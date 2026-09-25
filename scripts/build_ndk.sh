@@ -17,15 +17,15 @@ if [ "$PROFILE" = "release" ]; then
     RELEASE_ARGS+=("--release")
 fi
 
-cd "$ROOT"
+cd "$ROOT/rust"
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 \
   --platform 21 \
-  --manifest-path rust/Cargo.toml \
-  -o app/src/main/jniLibs \
+  --manifest-path Cargo.toml \
+  -o ../app/src/main/jniLibs \
   build -p yggdrasil_mobile "${RELEASE_ARGS[@]}"
 
 for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-    so="app/src/main/jniLibs/$abi/libyggdrasil_mobile.so"
+    so="$ROOT/app/src/main/jniLibs/$abi/libyggdrasil_mobile.so"
     if [ ! -f "$so" ]; then
         echo "MISSING: $so" >&2
         exit 1
