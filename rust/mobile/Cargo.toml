@@ -1,11 +1,20 @@
 [package]
 name = "yggdrasil_mobile"
+version = "0.1.0"
 edition = "2024"
 
 [lib]
+name = "yggdrasil_mobile"
 crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.21"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+toml = "1"
+serde_json = "1"
+hex = "0.4"
+rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "ansi", "std"] }
 yggdrasil = { path = "../yggdrasil-ng/crates/yggdrasil", default-features = false, features = ["ctl", "ws", "quic"] }

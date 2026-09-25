@@ -1,102 +1,539 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use jni::objects::{JClass, JString};
+//! Real Yggdrasil node core for Android (JNI bridge from `NativeBridge`).
+//!
+//! The Kotlin side owns the TUN fd and pumps IPv6 packets in Java:
+//! `sendBuffer` delivers one complete IPv6 packet *into* the mesh, `recvBuffer`
+//! takes one complete IPv6 packet *out of* the mesh. There is no TUN device
+//! here, hence no `tun` feature: this mirrors what `contrib/mobile/mobile.go`
+//! does with `iprwc.Write` / `iprwc.Read`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
+
+use ed25519_dalek::SigningKey;
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
 use jni::JNIEnv;
 
-const TOML_DEFAULT: &str = "private_key = \"\"\npeers = []\nlisten = []\nadmin_listen = \"none\"\nif_name = \"none\"\nif_mtu = 65535\nnode_info_privacy = false\nallowed_public_keys = []\n\n[node_info]\nname = \"\"\n\n[[multicast_interfaces]]\nregex = \".*\"\nbeacon = true\nlisten = true\npassword = \"\"\n";
+use yggdrasil::address::addr_for_key;
+use yggdrasil::config::Config;
+use yggdrasil::core::Core;
+use yggdrasil::firewall::Firewall;
+use yggdrasil::ipv6rwc::ReadWriteCloser;
+
+/// Bounded Java -> native queue. When full, `sendBuffer` drops the packet
+/// (returns JNI_FALSE) instead of blocking the Java reader thread.
+const WRITER_CHANNEL_CAPACITY: usize = 1024;
+
+/// An IPv6 packet cannot exceed 65535 bytes (16-bit payload length + header),
+/// and the VPN buffer is sized accordingly. Anything larger is bogus input.
+const MAX_PACKET_LEN: jint = 65535;
+
+/// Shared multi-threaded tokio runtime. Two workers are enough: the data path
+/// is a chain of small per-packet tasks (same conclusion as the daemon, which
+/// caps at WORKER_THREADS=3 on a 32-core box).
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// The live node, serialized behind this Mutex. Every command entry point
+/// (start/stop/retryPeers/getPeers/getAddress/...) locks it.
+static NODE: Mutex<Option<Node>> = Mutex::new(None);
+
+/// Convenience flag mirroring `NODE.is_some()`, readable without the lock.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Everything needed to bridge a running node to the Kotlin VPN threads.
+struct Node {
+    core: Arc<Core>,
+    rwc: Arc<ReadWriteCloser>,
+    /// Native reader task -> Java: packets coming out of the mesh.
+    rx_to_java: mpsc::Receiver<Vec<u8>>,
+    /// Java -> native writer task: packets heading into the mesh.
+    writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    /// Background tasks spawned for this node (reader, writer, key seed).
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Local TCP port (SOCKS5 listener); populated by the Phase C stub.
+    #[allow(dead_code)]
+    port: u16,
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime")
+    })
+}
+
+fn init_logging() {
+    static LOG_INIT: Once = Once::new();
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::io::stderr)
+            .try_init();
+    });
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn JNI_OnLoad(
     _vm: jni::JavaVM,
     _reserved: *mut std::ffi::c_void,
-) -> jni::sys::jint {
-    jni::sys::JNI_VERSION_1_6
+) -> jint {
+    init_logging();
+    JNI_VERSION_1_6
+}
+
+// ---------------------------------------------------------------------------
+// start / build / stop
+// ---------------------------------------------------------------------------
+
+/// Full lifecycle of one node: core wiring (same order as the daemon's
+/// `async_main`, minus TUN and admin socket), then the two VPN bridge tasks.
+async fn build_node(toml: String) -> Result<Node, String> {
+    let config: Config =
+        toml::from_str(&toml).map_err(|e| format!("invalid config TOML: {}", e))?;
+
+    let signing_key = match config.signing_key() {
+        Ok(sk) => sk,
+        Err(_) => {
+            tracing::warn!("no private key configured; using ephemeral key");
+            SigningKey::generate(&mut rand::rngs::OsRng)
+        }
+    };
+
+    let core = Core::new(signing_key, config.clone());
+    tracing::info!("node address {}, subnet {}", core.address(), core.subnet());
+
+    // Initialize links with core reference, then start listeners/peers.
+    core.init_links().await;
+    core.start().await;
+
+    // Construct firewall (if enabled). Default-off; matches main.rs.
+    let firewall = if config.firewall.enable {
+        match Firewall::new(&config.firewall) {
+            Ok(fw) => {
+                let fw = Arc::new(fw);
+                fw.spawn_gc();
+                Some(fw)
+            }
+            Err(e) => return Err(format!("invalid firewall config: {}", e)),
+        }
+    } else {
+        None
+    };
+
+    // Create the IPv6 RWC bridge and wire up path_notify.
+    let mtu = core.mtu();
+    let rwc = ReadWriteCloser::new(core.clone(), mtu, firewall);
+    core.set_path_notify(rwc.clone());
+
+    let mut tasks = Vec::new();
+
+    // Seed the key store with keys of directly-connected peers, re-running on a
+    // 2s timer (main.rs reuses this ticker to keep entries fresh).
+    let seed_core = core.clone();
+    let seed_rwc = rwc.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            ticker.tick().await;
+            for key in seed_core.get_peer_keys().await {
+                seed_rwc.update_key(key).await;
+            }
+        }
+    }));
+
+    // Multicast peer discovery; tolerated failure (same as main.rs).
+    if let Err(e) = core.start_multicast().await {
+        tracing::warn!("multicast peer discovery disabled: {}", e);
+    }
+
+    // Bridge channels. rx_to_java is unbounded (reader never blocks); the
+    // Java-side queue is bounded so sendBuffer can drop instead of stalling.
+    let (tx_to_java, rx_to_java) = mpsc::channel::<Vec<u8>>();
+    let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
+
+    // Reader: mesh -> Java. Breaks on core shutdown, dropping the sender so
+    // recvBuffer reports Disconnected (-> 0).
+    let reader_rwc = rwc.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match reader_rwc.read(&mut buf).await {
+                Ok(pkt) => {
+                    if tx_to_java.send(pkt.to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::trace!("RWC reader stopped: {}", e);
+                    break;
+                }
+            }
+        }
+    }));
+
+    // Writer: Java -> mesh. Errors end the loop (sendBuffer degrades to
+    // JNI_FALSE); matches the Go "_, _ = m.iprwc.Write(...)" semantics.
+    let writer_rwc = rwc.clone();
+    tasks.push(tokio::spawn(async move {
+        while let Ok(pkt) = writer_rx.recv() {
+            if let Err(e) = writer_rwc.write(&pkt).await {
+                tracing::trace!("RWC writer stopped: {}", e);
+                break;
+            }
+        }
+    }));
+
+    Ok(Node {
+        core,
+        rwc,
+        rx_to_java,
+        writer_tx: Some(writer_tx),
+        tasks,
+        port: 0,
+    })
+}
+
+/// Stop the node currently stored in NODE, if any. Safe to call repeatedly and
+/// safe when nothing ever started.
+fn stop_current() {
+    let node = NODE.lock().unwrap().take();
+    RUNNING.store(false, Ordering::SeqCst);
+    if let Some(mut node) = node {
+        stop_node(&mut node);
+    }
+}
+
+fn stop_node(node: &mut Node) {
+    // Abort the bridge tasks first so nothing is mid-read/write when the core
+    // goes away (avoids spurious "RWC read error" noise on shutdown).
+    for task in node.tasks.drain(..) {
+        task.abort();
+    }
+    let core = node.core.clone();
+    let rwc = node.rwc.clone();
+    let close_res = runtime().block_on(async move {
+        core.close_multicast().await;
+        let res = core.close().await;
+        rwc.cleanup().await;
+        res
+    });
+    if let Err(e) = close_res {
+        tracing::warn!("core close: {}", e);
+    }
+}
+
+fn start_node(toml: String) -> Result<(), String> {
+    // If a node is already running, stop it cleanly first (the app serializes
+    // start/stop on the main thread, so this is a restart path).
+    if NODE.lock().unwrap().is_some() {
+        stop_current();
+    }
+    let node = runtime().block_on(build_node(toml))?;
+    *NODE.lock().unwrap() = Some(node);
+    RUNNING.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start(
-    _env: JNIEnv, _class: JClass, _config_toml: JString,
-) -> jni::sys::jboolean {
-    jni::sys::JNI_TRUE
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendBuffer(
-    _env: JNIEnv, _class: JClass, _buf: jni::sys::jbyteArray, _length: jni::sys::jint,
-) -> jni::sys::jboolean {
-    jni::sys::JNI_FALSE
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_recvBuffer(
-    _env: JNIEnv, _class: JClass, _buf: jni::sys::jbyteArray,
-) -> jni::sys::jint {
-    0
+    mut env: JNIEnv,
+    _class: JClass,
+    config_toml: JString,
+) -> jboolean {
+    let toml = match env.get_string(&config_toml) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            tracing::error!("start: cannot read config string: {:?}", e);
+            return JNI_FALSE;
+        }
+    };
+    match start_node(toml) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            tracing::error!("start: failed to start node: {}", e);
+            JNI_FALSE
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stop(
-    _env: JNIEnv, _class: JClass,
+    _env: JNIEnv,
+    _class: JClass,
 ) {
+    stop_current();
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_retryPeersNow(
-    _env: JNIEnv, _class: JClass,
+    _env: JNIEnv,
+    _class: JClass,
 ) {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let guard = NODE.lock().unwrap();
+    if let Some(node) = guard.as_ref() {
+        runtime().block_on(node.core.retry_peers_now());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VPN data path (never blocks a Java thread)
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendBuffer(
+    env: JNIEnv,
+    _class: JClass,
+    buf: JByteArray,
+    length: jint,
+) -> jboolean {
+    if length <= 0 || length > MAX_PACKET_LEN {
+        return JNI_FALSE;
+    }
+    let mut tmp = vec![0i8; length as usize];
+    if env.get_byte_array_region(buf, 0, &mut tmp).is_err() {
+        return JNI_FALSE;
+    }
+    let pkt: Vec<u8> = tmp.into_iter().map(|b| b as u8).collect();
+    let guard = NODE.lock().unwrap();
+    match guard.as_ref().and_then(|n| n.writer_tx.as_ref()) {
+        Some(tx) => {
+            if tx.try_send(pkt).is_ok() {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }
+        None => JNI_FALSE,
+    }
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_recvBuffer(
+    env: JNIEnv,
+    _class: JClass,
+    buf: JByteArray,
+) -> jint {
+    let pkt = {
+        let guard = NODE.lock().unwrap();
+        match guard.as_ref() {
+            Some(node) => match node.rx_to_java.try_recv() {
+                Ok(pkt) => Some(pkt),
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => None,
+            },
+            // Node stopped: no packets will ever arrive again.
+            None => None,
+        }
+    };
+    let Some(pkt) = pkt else {
+        return 0;
+    };
+    let array_len = env.get_array_length(&buf).unwrap_or(0) as usize;
+    let n = pkt.len().min(array_len);
+    if n == 0 {
+        return 0;
+    }
+    let data: Vec<i8> = pkt[..n].iter().map(|&b| b as i8).collect();
+    if env.set_byte_array_region(buf, 0, &data).is_err() {
+        return 0;
+    }
+    n as jint
+}
+
+// ---------------------------------------------------------------------------
+// Status queries
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getPeersJSON(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = peers_json();
+    env.new_string(json).unwrap().into_raw()
+}
+
+fn peers_json() -> String {
+    let guard = NODE.lock().unwrap();
+    let Some(node) = guard.as_ref() else {
+        return "[]".to_string();
+    };
+    let peers = runtime().block_on(node.core.get_peers());
+    let arr: Vec<serde_json::Value> = peers
+        .into_iter()
+        .map(|p| {
+            let ip = if p.key != [0u8; 32] {
+                addr_for_key(&p.key).to_string()
+            } else {
+                String::new()
+            };
+            serde_json::json!({
+                "URI": p.uri,
+                "IP": ip,
+                "Up": p.up,
+                "Inbound": p.inbound,
+                "Port": 0,
+                "Priority": p.priority,
+                "Cost": p.cost,
+                "RXBytes": p.rx_bytes,
+                "TXBytes": p.tx_bytes,
+                "RXRate": p.rx_rate,
+                "TXRate": p.tx_rate,
+                "Uptime": p.uptime_secs,
+                "Latency": p.latency_ms,
+                "LastError": p.last_error,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(arr).to_string()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getAddress(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(node_address()).unwrap().into_raw()
+}
+
+fn node_address() -> String {
+    let guard = NODE.lock().unwrap();
+    guard
+        .as_ref()
+        .map(|n| n.core.address().to_string())
+        .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getSubnet(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(node_subnet()).unwrap().into_raw()
+}
+
+fn node_subnet() -> String {
+    let guard = NODE.lock().unwrap();
+    guard
+        .as_ref()
+        .map(|n| n.core.subnet().to_string())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Config / version generation
+// ---------------------------------------------------------------------------
+
+/// Pure helper (also exercised by `#[cfg(test)]`): a full TOML config with a
+/// fresh keypair, no TUN and no admin socket. Mirrors the Go
+/// `GenerateConfigJSON` (which sets IfName="none") plus admin_listen="none"
+/// since no admin socket ever exists on mobile.
+fn generated_config_toml() -> String {
+    let mut c = Config::generate();
+    // Config::generate() already mints a fresh keypair; re-mint explicitly to
+    // make the generated private key independent of that implementation detail.
+    c.private_key = hex::encode(SigningKey::generate(&mut rand::rngs::OsRng).to_keypair_bytes());
+    c.if_name = "none".to_string();
+    c.admin_listen = "none".to_string();
+    match toml::to_string(&c) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("generateConfig: serialization failed: {}", e);
+            String::new()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_generateConfig(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(generated_config_toml()).unwrap().into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getVersion(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(format!("ng-mobile-{}", env!("CARGO_PKG_VERSION")))
+        .unwrap()
+        .into_raw()
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 stubs (Phase C). The symbols above all carry a body; these three keep
+// their Phase A stub behavior on purpose.
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_startSocks(
-    _env: JNIEnv, _class: JClass, _listen_addr: JString,
-) -> jni::sys::jboolean {
-    jni::sys::JNI_FALSE
+    _env: JNIEnv,
+    _class: JClass,
+    _listen_addr: JString,
+) -> jboolean {
+    JNI_FALSE
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopSocks(
-    _env: JNIEnv, _class: JClass,
+    _env: JNIEnv,
+    _class: JClass,
 ) {
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_socksAddress(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
     env.new_string("").unwrap().into_raw()
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getPeersJSON(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
-    env.new_string("[]").unwrap().into_raw()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getAddress(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
-    env.new_string("").unwrap().into_raw()
-}
+    #[test]
+    fn config_roundtrip_signing_key_and_address() {
+        let cfg = Config::generate();
+        let text = toml::to_string(&cfg).expect("fresh config serializes");
+        let back: Config = toml::from_str(&text).expect("serialized config reparses");
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getSubnet(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
-    env.new_string("").unwrap().into_raw()
-}
+        let sk = back.signing_key().expect("fresh config has a usable key");
+        let pk = sk.verifying_key().to_bytes();
+        let addr = addr_for_key(&pk);
+        // Yggdrasil addresses live in 200::/7: first byte is always 0x02. The
+        // literal "200:" text form requires ones==0 in the leading-bit count,
+        // which is only 1/256 of random keys, so assert the real invariant the
+        // crate itself uses (`Address::is_valid` / `addr.0[0] == ADDRESS_PREFIX`).
+        assert!(addr.is_valid(), "address must be in 200::/7");
+        assert_eq!(addr.0[0], 0x02);
+        assert!(addr.to_string().starts_with('2'));
+        // Same key must also produce a well-formed /64 subnet prefix.
+        let subnet = yggdrasil::address::subnet_for_key(&pk);
+        assert_eq!(subnet.0[0], 0x03, "subnet must carry the 0x03 prefix");
+        assert!(subnet.to_string().ends_with("/64"));
+    }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_generateConfig(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
-    env.new_string(TOML_DEFAULT).unwrap().into_raw()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getVersion(
-    env: JNIEnv, _class: JClass,
-) -> jni::sys::jstring {
-    env.new_string("ng-0.1.0-android").unwrap().into_raw()
+    #[test]
+    fn generated_config_is_valid_toml_with_key() {
+        let text = generated_config_toml();
+        let cfg: Config = toml::from_str(&text).expect("generated config parses");
+        assert!(
+            cfg.signing_key().is_ok(),
+            "generated config must contain a usable private key"
+        );
+        assert_eq!(cfg.if_name, "none");
+        assert_eq!(cfg.admin_listen, "none");
+    }
 }
