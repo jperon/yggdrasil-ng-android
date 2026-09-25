@@ -1,0 +1,4 @@
+[submodule "rust/yggdrasil-ng"]
+	path = rust/yggdrasil-ng
+	url = https://github.com/Revertron/Yggdrasil-ng
+	branch = master
