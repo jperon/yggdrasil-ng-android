@@ -21,4 +21,5 @@ local.properties
 /app/src/main/jniLibs/
 rust/target/
 rust/mobile/target/
+rust/Cargo.lock
 /app/libs/
