@@ -10,7 +10,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import androidx.preference.PreferenceManager
-import mobile.Yggdrasil
 import java.util.concurrent.atomic.AtomicBoolean
 
 const val KEY_SOCKS_ENABLED = "socks_enabled"
@@ -66,7 +65,6 @@ class SocksProxyService : Service() {
         }
     }
 
-    private var yggdrasil = Yggdrasil()
     private val started = AtomicBoolean(false)
 
     private lateinit var config: ConfigurationProxy
@@ -119,9 +117,9 @@ class SocksProxyService : Service() {
 
         try {
             Log.d(TAG, config.getJSON().toString())
-            yggdrasil.startJSON(config.getJSONByteArray())
-            yggdrasil.startSocks("127.0.0.1:$port")
-            Log.i(TAG, "SOCKS5 proxy listening on ${yggdrasil.socksAddress()}")
+            NativeBridge.start(config.getToml())
+            NativeBridge.startSocks("127.0.0.1:$port")
+            Log.i(TAG, "SOCKS5 proxy listening on ${NativeBridge.socksAddress()}")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start SOCKS5 proxy", e)
             stopProxy()
@@ -133,11 +131,11 @@ class SocksProxyService : Service() {
             return
         }
         try {
-            yggdrasil.stopSocks()
+            NativeBridge.stopSocks()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stop SOCKS5 proxy", e)
         }
-        yggdrasil.stop()
+        NativeBridge.stop()
         multicastLock?.release()
         multicastLock = null
         stopForeground(true)

@@ -10,7 +10,6 @@ import android.util.Log
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.PreferenceManager
 import eu.neilalexander.yggdrasil.YggStateReceiver.Companion.YGG_STATE_INTENT
-import mobile.Yggdrasil
 import org.json.JSONArray
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -31,7 +30,6 @@ open class PacketTunnelProvider: VpnService() {
         const val ACTION_CONNECT = "eu.neilalexander.yggdrasil.PacketTunnelProvider.CONNECT"
     }
 
-    private var yggdrasil = Yggdrasil()
     private var started = AtomicBoolean()
 
     private lateinit var config: ConfigurationProxy
@@ -111,9 +109,9 @@ open class PacketTunnelProvider: VpnService() {
         }
 
         Log.d(TAG, config.getJSON().toString())
-        yggdrasil.startJSON(config.getJSONByteArray())
+        NativeBridge.start(config.getToml())
 
-        val address = yggdrasil.addressString
+        val address = NativeBridge.getAddress()
         val builder = Builder()
             .addAddress(address, 7)
             .addRoute("200::", 7)
@@ -127,7 +125,7 @@ open class PacketTunnelProvider: VpnService() {
             .allowFamily(OsConstants.AF_INET)
             .allowBypass()
             .setBlocking(true)
-            .setMtu(yggdrasil.mtu.toInt())
+            .setMtu(65535)
             .setSession("Yggdrasil")
         // On Android API 29+ apps can opt-in/out to using metered networks.
         // If we don't set metered status of VPN it is considered as metered.
@@ -182,7 +180,7 @@ open class PacketTunnelProvider: VpnService() {
             return
         }
 
-        yggdrasil.stop()
+        NativeBridge.stop()
 
         readerStream?.let {
             it.close()
@@ -228,7 +226,7 @@ open class PacketTunnelProvider: VpnService() {
         if (!started.get()) {
             return
         }
-        yggdrasil.retryPeersNow()
+        NativeBridge.retryPeersNow()
     }
 
     private fun updater() {
@@ -239,22 +237,22 @@ open class PacketTunnelProvider: VpnService() {
         }
         var lastStateUpdate = System.currentTimeMillis()
         updates@ while (started.get()) {
-            val treeJSON = yggdrasil.treeJSON
-            if ((application as  GlobalApplication).needUiUpdates()) {
+            val treeJSON = NativeBridge.getPeersJSON()
+            if ((application as GlobalApplication).needUiUpdates()) {
                 val intent = Intent(STATE_INTENT)
                 intent.putExtra("type", "state")
                 intent.putExtra("started", true)
-                intent.putExtra("ip", yggdrasil.addressString)
-                intent.putExtra("subnet", yggdrasil.subnetString)
-                intent.putExtra("pubkey", yggdrasil.publicKeyString)
-                intent.putExtra("peers", yggdrasil.peersJSON)
+                intent.putExtra("ip", NativeBridge.getAddress())
+                intent.putExtra("subnet", NativeBridge.getSubnet())
+                intent.putExtra("pubkey", "") // stub until Phase B (NativeBridge has no getPublicKey symbol)
+                intent.putExtra("peers", NativeBridge.getPeersJSON())
                 LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
             }
             val curTime = System.currentTimeMillis()
             if (lastStateUpdate + 10000 < curTime) {
                 val intent = Intent(YGG_STATE_INTENT)
                 var state = STATE_ENABLED
-                if (yggdrasil.routingEntries > 0) {
+                if (false) { // stub until Phase B
                     state = STATE_CONNECTED
                 }
                 if (treeJSON != null && treeJSON != "null") {
@@ -298,9 +296,9 @@ open class PacketTunnelProvider: VpnService() {
                 break@writes
             }
             try {
-                val len = yggdrasil.recvBuffer(buf)
+                val len = NativeBridge.recvBuffer(buf)
                 if (len > 0) {
-                    writerStream.write(buf, 0, len.toInt())
+                    writerStream.write(buf, 0, len)
                 }
             } catch (e: Exception) {
                 Log.i(TAG, "Error in write: $e")
@@ -333,7 +331,7 @@ open class PacketTunnelProvider: VpnService() {
             }
             try {
                 val n = readerStream.read(b)
-                yggdrasil.sendBuffer(b, n.toLong())
+                NativeBridge.sendBuffer(b, n)
             } catch (e: Exception) {
                 Log.i(TAG, "Error in sendBuffer: $e")
                 break@reads
