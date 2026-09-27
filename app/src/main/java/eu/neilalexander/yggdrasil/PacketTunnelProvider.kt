@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import android.util.Log
+import androidx.core.content.edit
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.PreferenceManager
 import eu.neilalexander.yggdrasil.YggStateReceiver.Companion.YGG_STATE_INTENT
@@ -160,6 +161,7 @@ open class PacketTunnelProvider: VpnService() {
                 )
                 Log.i(TAG, "Using dhtdns relay $relay (upstreams: $upstreams)")
                 builder.addDnsServer(relay)
+                preferences.edit { putString(KEY_DHTDNS_RELAY, relay) }
                 dhtdnsRelay = relay
                 dhtdnsUpstreams = upstreams
                 dhtdnsActive = true

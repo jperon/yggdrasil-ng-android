@@ -18,11 +18,15 @@ const val KEY_DHTDNS_NAME = "dhtdns_name"
 const val KEY_DHTDNS_PSK = "dhtdns_psk"
 const val KEY_DHTDNS_PEERS = "dhtdns_peers"
 const val KEY_DHTDNS_ZONE = "dhtdns_zone"
+const val KEY_DHTDNS_RELAY = "dhtdns_relay"
 
 object DhtdnsManager {
     private const val TAG = "dhtdns"
 
     const val DHTDNS_DNS_PORT = 8053
+    const val DHTDNS_GATEWAY = "[::1]:5355"
+    const val DHTDNS_MESH_PORT = 5354
+    const val SOCKS_DNS_LISTEN = "127.0.0.1:5353"
 
     private val NAME_RE = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
     private val PSK_RE = Regex("^[0-9a-fA-F]{64}$")
@@ -88,18 +92,21 @@ object DhtdnsManager {
         return null
     }
 
-    fun writeConfig(context: Context, address: String): File {
+    fun writeConfig(context: Context, address: String, socksGateway: String? = null): File {
         val dir = File(context.filesDir, "dhtdns")
         val stateDir = File(dir, "state")
         stateDir.mkdirs()
         val cfg = File(dir, "config.toml")
         val peerList = peers(context).joinToString(", ") { "\"$it\"" }
+        val listen = if (socksGateway != null) "::1" else "::"
+        val socks5Udp = if (socksGateway != null) "socks5_udp = \"$socksGateway\"\n" else ""
         val text = "" +
             "[node]\n" +
             "name = \"${name(context)}\"\n" +
             "address = \"$address\"\n" +
-            "listen = \"::\"\n" +
-            "port = 5354\n" +
+            "listen = \"$listen\"\n" +
+            socks5Udp +
+            "port = $DHTDNS_MESH_PORT\n" +
             "state_dir = \"${stateDir.path}\"\n" +
             "id_file = \"${File(stateDir, "node.id").path}\"\n" +
             "\n" +
@@ -119,7 +126,7 @@ object DhtdnsManager {
         return cfg
     }
 
-    fun start(context: Context, address: String) {
+    fun start(context: Context, address: String, socksGateway: String? = null) {
         val appContext = context.applicationContext
         if (!isEnabled(appContext) || !isAvailable(appContext) || validate(appContext) != null) {
             return
@@ -127,7 +134,7 @@ object DhtdnsManager {
         if (restartThread != null) {
             stop()
         }
-        val cfg = writeConfig(appContext, address)
+        val cfg = writeConfig(appContext, address, socksGateway)
         generation++
         val gen = generation
         running.set(true)

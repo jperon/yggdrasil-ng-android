@@ -71,6 +71,11 @@ class SocksProxyService : Service() {
     private lateinit var config: ConfigurationProxy
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    @Volatile
+    private var dhtdnsActive = false
+    private var dhtdnsUpstreams: String? = null
+    private var dhtdnsMonitorThread: Thread? = null
+
     override fun onCreate() {
         super.onCreate()
         config = ConfigurationProxy(applicationContext)
@@ -123,17 +128,94 @@ class SocksProxyService : Service() {
             logConfig.put("PrivateKey", "<masqué>")
             Log.d(TAG, logConfig.toString())
             NativeBridge.start(config.getToml())
-            NativeBridge.startSocks("127.0.0.1:$port")
+            val socksStarted = NativeBridge.startSocks("127.0.0.1:$port")
+            if (!socksStarted) {
+                Log.e(TAG, "Failed to start SOCKS5 listener on 127.0.0.1:$port")
+                stopProxy()
+                return
+            }
             Log.i(TAG, "SOCKS5 proxy listening on ${NativeBridge.socksAddress()}")
+
+            if (DhtdnsManager.isEnabled(this) &&
+                DhtdnsManager.isAvailable(this) &&
+                DhtdnsManager.validate(this) == null
+            ) {
+                val gatewayStarted = NativeBridge.startUdpGateway(
+                    DhtdnsManager.DHTDNS_GATEWAY, DhtdnsManager.DHTDNS_MESH_PORT
+                )
+                Log.i(TAG, "startUdpGateway -> $gatewayStarted")
+                val upstreams = DhtdnsManager.upstreamServers(this)
+                val listenerStarted = NativeBridge.startDnsListener(
+                    DhtdnsManager.SOCKS_DNS_LISTEN,
+                    DhtdnsManager.zone(this),
+                    DhtdnsManager.DHTDNS_DNS_PORT,
+                    upstreams
+                )
+                Log.i(TAG, "startDnsListener -> $listenerStarted")
+                if (gatewayStarted && listenerStarted) {
+                    DhtdnsManager.start(this, NativeBridge.getAddress(), DhtdnsManager.DHTDNS_GATEWAY)
+                    dhtdnsActive = true
+                    dhtdnsUpstreams = upstreams
+                    startDhtdnsMonitor()
+                    Log.i(TAG, "dhtdns active in SOCKS mode (upstreams: $upstreams)")
+                } else {
+                    Log.e(TAG, "dhtdns not started in SOCKS mode (gateway=$gatewayStarted, listener=$listenerStarted)")
+                    if (listenerStarted) {
+                        NativeBridge.stopDnsListener()
+                    }
+                    if (gatewayStarted) {
+                        NativeBridge.stopUdpGateway()
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start SOCKS5 proxy", e)
             stopProxy()
         }
     }
 
+    private fun startDhtdnsMonitor() {
+        dhtdnsMonitorThread = Thread {
+            while (started.get() && dhtdnsActive) {
+                try {
+                    Thread.sleep(30000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!started.get() || !dhtdnsActive) {
+                    break
+                }
+                val upstreams = DhtdnsManager.upstreamServers(this)
+                if (upstreams != dhtdnsUpstreams) {
+                    NativeBridge.stopDnsListener()
+                    val restarted = NativeBridge.startDnsListener(
+                        DhtdnsManager.SOCKS_DNS_LISTEN,
+                        DhtdnsManager.zone(this),
+                        DhtdnsManager.DHTDNS_DNS_PORT,
+                        upstreams
+                    )
+                    Log.i(TAG, "Updated dhtdns upstreams: $upstreams (listener restarted: $restarted)")
+                    if (restarted) {
+                        dhtdnsUpstreams = upstreams
+                    }
+                }
+            }
+        }
+        dhtdnsMonitorThread?.start()
+    }
+
     private fun stopProxy() {
         if (!started.compareAndSet(true, false)) {
             return
+        }
+        dhtdnsMonitorThread?.interrupt()
+        dhtdnsMonitorThread = null
+        if (dhtdnsActive) {
+            DhtdnsManager.stop()
+            NativeBridge.stopDnsListener()
+            NativeBridge.stopUdpGateway()
+            dhtdnsActive = false
+            dhtdnsUpstreams = null
         }
         try {
             NativeBridge.stopSocks()
