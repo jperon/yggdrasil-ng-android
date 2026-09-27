@@ -21,6 +21,8 @@ object NativeBridge {
     external fun clearDnsRelay()
     external fun startDnsListener(listen: String, zone: String, dhtdnsPort: Int, upstreams: String): Boolean
     external fun stopDnsListener()
+    external fun startUdpGateway(local: String, meshPort: Int): Boolean
+    external fun stopUdpGateway()
     external fun generateConfig(): String
     external fun getVersion(): String
 }

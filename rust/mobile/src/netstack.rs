@@ -302,6 +302,7 @@ pub struct UdpHandle {
 
 #[allow(dead_code)]
 impl UdpHandle {
+    /// Send one datagram to `dst` (bounded channel: awaits for room).
     pub async fn send_to(&self, data: &[u8], dst: SocketAddrV6) -> io::Result<()> {
         self.out_tx
             .send((data.to_vec(), dst))
@@ -311,6 +312,51 @@ impl UdpHandle {
         Ok(())
     }
 
+    /// Wait for the next inbound datagram and its real source.
+    pub async fn recv_from(&mut self) -> io::Result<(Vec<u8>, SocketAddrV6)> {
+        self.in_rx
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "netstack stopped"))
+    }
+
+    /// Split into independently usable sender and receiver. Both directions
+    /// need the handle at the same time (a gateway relays while it waits for
+    /// the next datagram), so a `&mut self` API cannot serve them.
+    pub fn split(self) -> (UdpSender, UdpReceiver) {
+        (
+            UdpSender {
+                out_tx: self.out_tx,
+                wake: self.wake,
+            },
+            UdpReceiver { in_rx: self.in_rx },
+        )
+    }
+}
+
+/// Send half of a split [`UdpHandle`].
+pub struct UdpSender {
+    out_tx: mpsc::Sender<(Vec<u8>, SocketAddrV6)>,
+    wake: Arc<Notify>,
+}
+
+impl UdpSender {
+    pub async fn send_to(&self, data: &[u8], dst: SocketAddrV6) -> io::Result<()> {
+        self.out_tx
+            .send((data.to_vec(), dst))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "netstack stopped"))?;
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+/// Receive half of a split [`UdpHandle`].
+pub struct UdpReceiver {
+    in_rx: mpsc::Receiver<(Vec<u8>, SocketAddrV6)>,
+}
+
+impl UdpReceiver {
     pub async fn recv_from(&mut self) -> io::Result<(Vec<u8>, SocketAddrV6)> {
         self.in_rx
             .recv()
@@ -623,6 +669,9 @@ impl PollState {
                 }));
             }
             Command::UdpBind { port, reply } => {
+                // smoltcp rejects port 0 ("Unaddressable"): allocate an
+                // ephemeral mesh port, one per association.
+                let port = if port == 0 { self.alloc_local_port() } else { port };
                 let mut socket = udp::Socket::new(udp_buffer(), udp_buffer());
                 if let Err(e) = socket.bind(port) {
                     let _ = reply.send(Err(format!("bind: {:?}", e)));

@@ -11,6 +11,7 @@
 mod dns_relay;
 mod netstack;
 mod socks;
+mod udpgw;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +77,8 @@ struct Node {
     socks: Option<SocksServer>,
     /// SOCKS-mode local DNS listener, if any.
     dns_listener: Option<dns_relay::DnsListener>,
+    /// SOCKS-mode dhtdns UDP gateway, if any.
+    udp_gateway: Option<udpgw::UdpGateway>,
     /// Local TCP port of the SOCKS5 listener (0 when stopped).
     port: u16,
 }
@@ -358,6 +361,7 @@ async fn build_node(toml: String) -> Result<Node, String> {
         netstack_slot,
         socks: None,
         dns_listener: None,
+        udp_gateway: None,
         port: 0,
     })
 }
@@ -381,6 +385,9 @@ fn stop_node(node: &mut Node) {
     }
     if let Some(listener) = node.dns_listener.take() {
         listener.shutdown();
+    }
+    if let Some(gateway) = node.udp_gateway.take() {
+        gateway.shutdown();
     }
     if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
         netstack.shutdown();
@@ -1015,6 +1022,10 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopS
         if let Some(server) = node.socks.take() {
             server.shutdown();
         }
+        // The gateway relays through the netstack: stop it before the stack.
+        if let Some(gateway) = node.udp_gateway.take() {
+            gateway.shutdown();
+        }
         if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
             netstack.shutdown();
         }
@@ -1036,6 +1047,101 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_socks
             .unwrap_or_default()
     };
     env.new_string(address).unwrap().into_raw()
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS-mode dhtdns UDP gateway
+// ---------------------------------------------------------------------------
+
+/// Start the local UDP gateway that relays dhtdns' encapsulated datagrams
+/// through the mesh, from the fixed `mesh_port`. Requires the SOCKS-mode
+/// netstack to be running (startSocks first). Returns false otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_startUdpGateway(
+    mut env: JNIEnv,
+    _class: JClass,
+    local: JString,
+    mesh_port: jint,
+) -> jboolean {
+    jni_guard("startUdpGateway", JNI_FALSE, || {
+        let local_str: String = match env.get_string(&local) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                tracing::error!("startUdpGateway: cannot read address string: {:?}", e);
+                return JNI_FALSE;
+            }
+        };
+        let addr: SocketAddr = match local_str.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                tracing::error!("startUdpGateway: invalid address {:?}: {}", local_str, e);
+                return JNI_FALSE;
+            }
+        };
+        if !(1..=65535).contains(&mesh_port) {
+            return JNI_FALSE;
+        }
+
+        // Take the netstack handle under a short lock and drop `NODE` before
+        // the `block_on` (rule: never block_on under the node lock).
+        let netstack = {
+            let guard = NODE.lock().unwrap();
+            let Some(node) = guard.as_ref() else {
+                tracing::warn!("startUdpGateway: no node running");
+                return JNI_FALSE;
+            };
+            match node.netstack_slot.lock().unwrap().clone() {
+                Some(netstack) => netstack,
+                None => {
+                    tracing::warn!("startUdpGateway: SOCKS/netstack not running");
+                    return JNI_FALSE;
+                }
+            }
+        };
+
+        let gateway = match runtime().block_on(udpgw::start_gateway(
+            addr,
+            netstack,
+            mesh_port as u16,
+        )) {
+            Ok(gateway) => gateway,
+            Err(e) => {
+                tracing::error!("startUdpGateway: {}", e);
+                return JNI_FALSE;
+            }
+        };
+
+        let mut guard = NODE.lock().unwrap();
+        match guard.as_mut() {
+            Some(node) => {
+                if let Some(old) = node.udp_gateway.replace(gateway) {
+                    old.shutdown();
+                }
+                tracing::info!("UDP gateway on {}", local_str);
+                JNI_TRUE
+            }
+            None => {
+                gateway.shutdown();
+                JNI_FALSE
+            }
+        }
+    })
+}
+
+/// Stop the SOCKS-mode dhtdns UDP gateway, if any.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopUdpGateway(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    jni_guard("stopUdpGateway", (), || {
+        let mut guard = NODE.lock().unwrap();
+        if let Some(node) = guard.as_mut() {
+            if let Some(gateway) = node.udp_gateway.take() {
+                gateway.shutdown();
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1166,6 +1272,11 @@ mod tests {
         listener.local_addr().expect("probe addr").port()
     }
 
+    fn free_udp_port() -> u16 {
+        let sock = std::net::UdpSocket::bind("[::1]:0").expect("bind probe");
+        sock.local_addr().expect("probe addr").port()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn socks_connect_roundtrip_through_mesh() {
         let outcome = tokio::time::timeout(Duration::from_secs(60), async {
@@ -1268,6 +1379,112 @@ mod tests {
         .await;
 
         assert!(outcome.is_ok(), "e2e test timed out after 60s");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_gateway_roundtrip_through_mesh() {
+        let outcome = tokio::time::timeout(Duration::from_secs(90), async {
+            let listen_port = free_tcp_port();
+            let (core_a, _rwc_a, netstack_a) =
+                start_test_node(vec![format!("tcp://[::1]:{}", listen_port)], Vec::new()).await;
+            let (core_b, _rwc_b, netstack_b) =
+                start_test_node(Vec::new(), vec![format!("tcp://[::1]:{}", listen_port)]).await;
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if core_b.get_peers().await.iter().any(|p| p.up) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "peering never came up");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            // Echo server on B's mesh port 5354, recording the sources seen.
+            let mut echo = netstack_b.udp_bind(5354).await.expect("mesh udp bind");
+            let seen: Arc<Mutex<Vec<std::net::SocketAddrV6>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_echo = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    match echo.recv_from().await {
+                        Ok((data, src)) => {
+                            seen_echo.lock().unwrap().push(src);
+                            let _ = echo.send_to(&data, src).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // Gateway on A: local socket on [::1], fixed mesh port 5354.
+            let gateway = crate::udpgw::start_gateway(
+                format!("[::1]:{}", free_udp_port()).parse().unwrap(),
+                netstack_a.clone(),
+                5354,
+            )
+            .await
+            .expect("gateway start");
+
+            let b_address = Ipv6Addr::from(core_b.address().0);
+            let a_address = Ipv6Addr::from(core_a.address().0);
+            let client = tokio::net::UdpSocket::bind("[::1]:0")
+                .await
+                .expect("client bind");
+            let mut buf = [0u8; 512];
+
+            // UDP has no retransmit: unlike the TCP tests (saved by SYN
+            // retries), a datagram sent before the key store is populated is
+            // dropped for good. Warm the path up with a probe until it answers.
+            let warmup_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let probe = crate::udpgw::build_udp_datagram(b_address, 5354, b"warmup");
+                let _ = client.send_to(&probe, gateway.local_addr()).await;
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < warmup_deadline,
+                    "mesh UDP path never became ready"
+                );
+            }
+            seen.lock().unwrap().clear();
+
+            for i in 0..3u8 {
+                let payload = vec![i, i.wrapping_add(1), i.wrapping_add(2)];
+                let datagram = crate::udpgw::build_udp_datagram(b_address, 5354, &payload);
+                client
+                    .send_to(&datagram, gateway.local_addr())
+                    .await
+                    .expect("client send");
+                let (n, _) = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut buf))
+                    .await
+                    .expect("gateway reply timeout")
+                    .expect("gateway reply");
+                let (src, sport, data) =
+                    crate::udpgw::parse_udp_request(&buf[..n]).expect("parse reply");
+                assert_eq!(src, b_address, "reply source must be B");
+                assert_eq!(sport, 5354, "reply source port must be 5354");
+                assert_eq!(data, &payload[..], "payload must round-trip");
+            }
+
+            // On B the source must be A's address and the fixed port 5354.
+            let sources = seen.lock().unwrap().clone();
+            assert!(sources.len() >= 3, "B must have seen all three datagrams");
+            for src in &sources {
+                assert_eq!(*src.ip(), a_address, "source address must be A");
+                assert_eq!(src.port(), 5354, "source port must be the fixed 5354");
+            }
+
+            gateway.shutdown();
+            netstack_a.shutdown();
+            netstack_b.shutdown();
+            let _ = core_a.close().await;
+            let _ = core_b.close().await;
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "gateway e2e test timed out after 90s");
     }
 
     /// Minimal uncompressed DNS query (IN class) for `name`.
