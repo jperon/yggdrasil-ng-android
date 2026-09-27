@@ -88,6 +88,31 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Extract a readable message from a `catch_unwind` panic payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Run a JNI entry point body under `catch_unwind`. Panicking out of an
+/// `extern "system"` function is UB and aborts the process
+/// (`panic_cannot_unwind`), so every export wraps its body here: on unwind it
+/// logs and returns `neutral` instead of killing the app.
+fn jni_guard<T>(what: &str, neutral: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => {
+            tracing::error!("{} panicked: {}", what, panic_message(&*payload));
+            neutral
+        }
+    }
+}
+
 fn init_logging() {
     static LOG_INIT: Once = Once::new();
     LOG_INIT.call_once(|| {
@@ -288,15 +313,31 @@ async fn build_node(toml: String) -> Result<Node, String> {
         }
     }));
 
-    // Writer: Java -> mesh. `recv().await` yields to the runtime; the loop ends
-    // when all senders are dropped or a write fails (sendBuffer then degrades
-    // to JNI_FALSE); matches the Go "_, _ = m.iprwc.Write(...)" semantics.
+    // Writer: Java -> mesh. `recv().await` yields to the runtime. A write
+    // failure drops *this* packet but must NOT kill the task: Android's tun0
+    // emits link-local (`fe80::…`) source addresses that `ReadWriteCloser`
+    // rejects with "invalid source address", and stopping on the first such
+    // packet silenced the whole node. The loop only ends when the channel is
+    // closed (all senders dropped).
     let writer_rwc = rwc.clone();
     tasks.push(tokio::spawn(async move {
+        // Rate-limit the (very frequent) invalid-source noise to one line per
+        // 10 s while keeping every other error at `warn`.
+        let mut last_invalid_log: Option<std::time::Instant> = None;
         while let Some(pkt) = writer_rx.recv().await {
             if let Err(e) = writer_rwc.write(&pkt).await {
-                tracing::warn!("RWC writer stopped: {}", e);
-                return;
+                if e.contains("invalid source address") {
+                    let now = std::time::Instant::now();
+                    let due = last_invalid_log
+                        .map(|last| now.duration_since(last) >= Duration::from_secs(10))
+                        .unwrap_or(true);
+                    if due {
+                        tracing::debug!("RWC writer: dropped packet: {}", e);
+                        last_invalid_log = Some(now);
+                    }
+                } else {
+                    tracing::warn!("RWC writer error (packet dropped): {}", e);
+                }
             }
         }
         tracing::warn!("Java->mesh writer stopped: all senders dropped");
@@ -378,20 +419,22 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
     _class: JClass,
     config_toml: JString,
 ) -> jboolean {
-    let toml = match env.get_string(&config_toml) {
-        Ok(s) => s.into(),
-        Err(e) => {
-            tracing::error!("start: cannot read config string: {:?}", e);
-            return JNI_FALSE;
+    jni_guard("start", JNI_FALSE, || {
+        let toml: String = match env.get_string(&config_toml) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                tracing::error!("start: cannot read config string: {:?}", e);
+                return JNI_FALSE;
+            }
+        };
+        match start_node(toml) {
+            Ok(()) => JNI_TRUE,
+            Err(e) => {
+                tracing::error!("start: failed to start node: {}", e);
+                JNI_FALSE
+            }
         }
-    };
-    match start_node(toml) {
-        Ok(()) => JNI_TRUE,
-        Err(e) => {
-            tracing::error!("start: failed to start node: {}", e);
-            JNI_FALSE
-        }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -407,6 +450,13 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_retry
     _env: JNIEnv,
     _class: JClass,
 ) {
+    jni_guard("retryPeersNow", (), retry_peers_now)
+}
+
+/// Kick the running node's peer manager. Safe (and a no-op) outside the
+/// runtime: the `block_on` below enters it. Extracted from the JNI export so
+/// `#[cfg(test)]` exercises the exact same path from a non-runtime thread.
+fn retry_peers_now() {
     if !RUNNING.load(Ordering::SeqCst) {
         return;
     }
@@ -416,10 +466,13 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_retry
     let Some(core) = core else {
         return;
     };
-    match runtime().block_on(tokio::time::timeout(
-        Duration::from_secs(5),
-        core.retry_peers_now(),
-    )) {
+    // The `timeout` future (and thus its `Sleep`) must be *constructed* inside
+    // the runtime context: building it outside `block_on` calls
+    // `Handle::current()` before a reactor exists -> "no reactor running"
+    // panic from the JNI entry point (which then aborts the app).
+    match runtime().block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), core.retry_peers_now()).await
+    }) {
         Ok(()) => {}
         Err(_) => tracing::warn!("retryPeersNow: timed out after 5s"),
     }
@@ -436,47 +489,49 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendB
     buf: JByteArray,
     length: jint,
 ) -> jboolean {
-    if length <= 0 || length > MAX_PACKET_LEN {
-        return JNI_FALSE;
-    }
-    let mut tmp = vec![0i8; length as usize];
-    if env.get_byte_array_region(buf, 0, &mut tmp).is_err() {
-        return JNI_FALSE;
-    }
-    let pkt: Vec<u8> = tmp.into_iter().map(|b| b as u8).collect();
+    jni_guard("sendBuffer", JNI_FALSE, || {
+        if length <= 0 || length > MAX_PACKET_LEN {
+            return JNI_FALSE;
+        }
+        let mut tmp = vec![0i8; length as usize];
+        if env.get_byte_array_region(buf, 0, &mut tmp).is_err() {
+            return JNI_FALSE;
+        }
+        let pkt: Vec<u8> = tmp.into_iter().map(|b| b as u8).collect();
 
-    // Intercept UDP/53 packets addressed to the virtual resolver. Such a
-    // packet must NOT go into the mesh: it is handled asynchronously and
-    // resumes its life through `recvBuffer` once the answer is ready.
-    if let Some(cfg) = dns_relay::snapshot() {
-        if let Some(addr) = cfg.addr {
-            if dns_relay::parse_udp6_to(&pkt, addr, 53).is_some() {
-                let inject = NODE.lock().unwrap().as_ref().map(|n| n.java_tx.clone());
-                if let Some(inject) = inject {
-                    runtime().spawn(dns_relay::relay(cfg, pkt, inject));
+        // Intercept UDP/53 packets addressed to the virtual resolver. Such a
+        // packet must NOT go into the mesh: it is handled asynchronously and
+        // resumes its life through `recvBuffer` once the answer is ready.
+        if let Some(cfg) = dns_relay::snapshot() {
+            if let Some(addr) = cfg.addr {
+                if dns_relay::parse_udp6_to(&pkt, addr, 53).is_some() {
+                    let inject = NODE.lock().unwrap().as_ref().map(|n| n.java_tx.clone());
+                    if let Some(inject) = inject {
+                        runtime().spawn(dns_relay::relay(cfg, pkt, inject));
+                    }
+                    return JNI_TRUE;
                 }
-                return JNI_TRUE;
             }
         }
-    }
 
-    // Clone the sender under `NODE`, release the lock, then `try_send` (the
-    // sender clone is cheap and the bounded channel drops when full).
-    let tx = NODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|n| n.writer_tx.clone());
-    match tx {
-        Some(tx) => {
-            if tx.try_send(pkt).is_ok() {
-                JNI_TRUE
-            } else {
-                JNI_FALSE
+        // Clone the sender under `NODE`, release the lock, then `try_send` (the
+        // sender clone is cheap and the bounded channel drops when full).
+        let tx = NODE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|n| n.writer_tx.clone());
+        match tx {
+            Some(tx) => {
+                if tx.try_send(pkt).is_ok() {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }
             }
+            None => JNI_FALSE,
         }
-        None => JNI_FALSE,
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -485,33 +540,35 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_recvB
     _class: JClass,
     buf: JByteArray,
 ) -> jint {
-    // Never takes `NODE`: wait up to 100 ms on the dedicated receiver so an
-    // idle Kotlin writer thread parks in native code instead of spinning.
-    let pkt = {
-        let guard = RX.lock().unwrap();
-        match guard.as_ref() {
-            Some(rx) => match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(pkt) => Some(pkt),
-                // Timeout or all senders gone: report "no packet right now".
-                Err(_) => None,
-            },
-            // Node stopped: no packets will ever arrive again.
-            None => None,
+    jni_guard("recvBuffer", 0, || {
+        // Never takes `NODE`: wait up to 100 ms on the dedicated receiver so an
+        // idle Kotlin writer thread parks in native code instead of spinning.
+        let pkt = {
+            let guard = RX.lock().unwrap();
+            match guard.as_ref() {
+                Some(rx) => match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(pkt) => Some(pkt),
+                    // Timeout or all senders gone: report "no packet right now".
+                    Err(_) => None,
+                },
+                // Node stopped: no packets will ever arrive again.
+                None => None,
+            }
+        };
+        let Some(pkt) = pkt else {
+            return 0;
+        };
+        let array_len = env.get_array_length(&buf).unwrap_or(0) as usize;
+        let n = pkt.len().min(array_len);
+        if n == 0 {
+            return 0;
         }
-    };
-    let Some(pkt) = pkt else {
-        return 0;
-    };
-    let array_len = env.get_array_length(&buf).unwrap_or(0) as usize;
-    let n = pkt.len().min(array_len);
-    if n == 0 {
-        return 0;
-    }
-    let data: Vec<i8> = pkt[..n].iter().map(|&b| b as i8).collect();
-    if env.set_byte_array_region(buf, 0, &data).is_err() {
-        return 0;
-    }
-    n as jint
+        let data: Vec<i8> = pkt[..n].iter().map(|&b| b as i8).collect();
+        if env.set_byte_array_region(buf, 0, &data).is_err() {
+            return 0;
+        }
+        n as jint
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -535,10 +592,10 @@ fn peers_json() -> String {
         Some(node) => node.core.clone(),
         None => return "[]".to_string(),
     };
-    let peers = match runtime().block_on(tokio::time::timeout(
-        Duration::from_secs(2),
-        core.get_peers(),
-    )) {
+    // Build the `timeout` *inside* the runtime context (see retryPeersNow).
+    let peers = match runtime().block_on(async move {
+        tokio::time::timeout(Duration::from_secs(2), core.get_peers()).await
+    }) {
         Ok(peers) => peers,
         Err(_) => {
             tracing::warn!("get_peers: timed out after 2s");
@@ -615,10 +672,16 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getDn
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let addr = dns_relay::relay_address(&node_subnet())
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    env.new_string(addr).unwrap().into_raw()
+    let empty = env
+        .new_string("")
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut());
+    jni_guard("getDnsRelayAddress", empty, || {
+        let addr = dns_relay::relay_address(&node_subnet())
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        env.new_string(addr).unwrap().into_raw()
+    })
 }
 
 /// Install the relay configuration. `upstreams` is a comma-separated list of
@@ -654,19 +717,21 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_setDn
     dhtdns_port: jint,
     upstreams: JString,
 ) -> jboolean {
-    let zone: String = match env.get_string(&zone) {
-        Ok(s) => s.into(),
-        Err(_) => return JNI_FALSE,
-    };
-    let upstreams: String = match env.get_string(&upstreams) {
-        Ok(s) => s.into(),
-        Err(_) => return JNI_FALSE,
-    };
-    if set_dns_relay(zone, dhtdns_port, upstreams) {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    jni_guard("setDnsRelay", JNI_FALSE, || {
+        let zone: String = match env.get_string(&zone) {
+            Ok(s) => s.into(),
+            Err(_) => return JNI_FALSE,
+        };
+        let upstreams: String = match env.get_string(&upstreams) {
+            Ok(s) => s.into(),
+            Err(_) => return JNI_FALSE,
+        };
+        if set_dns_relay(zone, dhtdns_port, upstreams) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -731,83 +796,85 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
     _class: JClass,
     listen_addr: JString,
 ) -> jboolean {
-    let addr_str: String = match env.get_string(&listen_addr) {
-        Ok(s) => s.into(),
-        Err(e) => {
-            tracing::error!("startSocks: cannot read address string: {:?}", e);
-            return JNI_FALSE;
-        }
-    };
-    let addr: SocketAddr = match addr_str.parse() {
-        Ok(addr) => addr,
-        Err(e) => {
-            tracing::error!("startSocks: invalid listen address {:?}: {}", addr_str, e);
-            return JNI_FALSE;
-        }
-    };
-
-    // Take the handles we need under a short lock, then drop `NODE` before any
-    // `block_on`. Holding it across `Netstack::new`/`SocksServer::start` would
-    // freeze every other JNI call for the lifetime of those awaits.
-    let (core, rwc, netstack_slot, cached_netstack) = {
-        let mut guard = NODE.lock().unwrap();
-        let Some(node) = guard.as_mut() else {
-            tracing::warn!("startSocks: no node running");
-            return JNI_FALSE;
+    jni_guard("startSocks", JNI_FALSE, || {
+        let addr_str: String = match env.get_string(&listen_addr) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                tracing::error!("startSocks: cannot read address string: {:?}", e);
+                return JNI_FALSE;
+            }
         };
-        // A previous server, if any, is replaced.
-        if let Some(server) = node.socks.take() {
-            server.shutdown();
-        }
-        let cached = node.netstack_slot.lock().unwrap().clone();
-        (
-            node.core.clone(),
-            node.rwc.clone(),
-            node.netstack_slot.clone(),
-            cached,
-        )
-    };
-
-    let netstack = match cached_netstack {
-        Some(netstack) => netstack,
-        None => {
-            let address = Ipv6Addr::from(core.address().0);
-            let mtu = core.mtu() as usize;
-            let netstack = runtime().block_on(async move { Netstack::new(rwc, address, mtu) });
-            *netstack_slot.lock().unwrap() = Some(netstack.clone());
-            netstack
-        }
-    };
-
-    let server = match runtime().block_on(SocksServer::start(addr, netstack.clone())) {
-        Ok(server) => server,
-        Err(e) => {
-            tracing::error!("startSocks: {}", e);
-            if let Some(netstack) = netstack_slot.lock().unwrap().take() {
-                netstack.shutdown();
+        let addr: SocketAddr = match addr_str.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                tracing::error!("startSocks: invalid listen address {:?}: {}", addr_str, e);
+                return JNI_FALSE;
             }
-            return JNI_FALSE;
-        }
-    };
+        };
 
-    // The node may have been stopped while we were awaiting; re-check before
-    // publishing the server.
-    let mut guard = NODE.lock().unwrap();
-    match guard.as_mut() {
-        Some(node) => {
-            node.port = server.local_addr().port();
-            node.socks = Some(server);
-            tracing::info!("SOCKS5 listening on {}", addr_str);
-            JNI_TRUE
-        }
-        None => {
-            server.shutdown();
-            if let Some(netstack) = netstack_slot.lock().unwrap().take() {
-                netstack.shutdown();
+        // Take the handles we need under a short lock, then drop `NODE` before
+        // any `block_on`. Holding it across `Netstack::new`/`SocksServer::start`
+        // would freeze every other JNI call for the lifetime of those awaits.
+        let (core, rwc, netstack_slot, cached_netstack) = {
+            let mut guard = NODE.lock().unwrap();
+            let Some(node) = guard.as_mut() else {
+                tracing::warn!("startSocks: no node running");
+                return JNI_FALSE;
+            };
+            // A previous server, if any, is replaced.
+            if let Some(server) = node.socks.take() {
+                server.shutdown();
             }
-            JNI_FALSE
+            let cached = node.netstack_slot.lock().unwrap().clone();
+            (
+                node.core.clone(),
+                node.rwc.clone(),
+                node.netstack_slot.clone(),
+                cached,
+            )
+        };
+
+        let netstack = match cached_netstack {
+            Some(netstack) => netstack,
+            None => {
+                let address = Ipv6Addr::from(core.address().0);
+                let mtu = core.mtu() as usize;
+                let netstack = runtime().block_on(async move { Netstack::new(rwc, address, mtu) });
+                *netstack_slot.lock().unwrap() = Some(netstack.clone());
+                netstack
+            }
+        };
+
+        let server = match runtime().block_on(SocksServer::start(addr, netstack.clone())) {
+            Ok(server) => server,
+            Err(e) => {
+                tracing::error!("startSocks: {}", e);
+                if let Some(netstack) = netstack_slot.lock().unwrap().take() {
+                    netstack.shutdown();
+                }
+                return JNI_FALSE;
+            }
+        };
+
+        // The node may have been stopped while we were awaiting; re-check
+        // before publishing the server.
+        let mut guard = NODE.lock().unwrap();
+        match guard.as_mut() {
+            Some(node) => {
+                node.port = server.local_addr().port();
+                node.socks = Some(server);
+                tracing::info!("SOCKS5 listening on {}", addr_str);
+                JNI_TRUE
+            }
+            None => {
+                server.shutdown();
+                if let Some(netstack) = netstack_slot.lock().unwrap().take() {
+                    netstack.shutdown();
+                }
+                JNI_FALSE
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -815,17 +882,19 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopS
     _env: JNIEnv,
     _class: JClass,
 ) {
-    let mut guard = NODE.lock().unwrap();
-    let Some(node) = guard.as_mut() else {
-        return;
-    };
-    if let Some(server) = node.socks.take() {
-        server.shutdown();
-    }
-    if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
-        netstack.shutdown();
-    }
-    node.port = 0;
+    jni_guard("stopSocks", (), || {
+        let mut guard = NODE.lock().unwrap();
+        let Some(node) = guard.as_mut() else {
+            return;
+        };
+        if let Some(server) = node.socks.take() {
+            server.shutdown();
+        }
+        if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
+            netstack.shutdown();
+        }
+        node.port = 0;
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -880,6 +949,42 @@ mod tests {
         );
         assert_eq!(cfg.if_name, "none");
         assert_eq!(cfg.admin_listen, "none");
+    }
+
+    /// Regression: `peers_json` / `retry_peers_now` used to build their
+    /// `tokio::time::timeout` *outside* `block_on`, which calls
+    /// `Handle::current()` before any reactor exists and panics with
+    /// "no reactor running". Called on a JNI (non-runtime) thread this panicked
+    /// out of `extern "system"` and aborted the app. Run both from a plain std
+    /// thread, with and without a live node, and require valid JSON / no panic.
+    #[test]
+    fn peers_json_and_retry_peers_now_from_non_runtime_thread() {
+        let handle = std::thread::spawn(|| {
+            // No node: neutral `[]`, still valid JSON.
+            let without_node = peers_json();
+            assert_eq!(without_node, "[]");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&without_node).is_ok(),
+                "empty peers must be valid JSON"
+            );
+
+            // Real node started through the JNI-facing path, no peers.
+            start_node(generated_config_toml()).expect("node starts");
+            assert!(RUNNING.load(Ordering::SeqCst));
+
+            let with_node = peers_json();
+            let parsed: serde_json::Value =
+                serde_json::from_str(&with_node).expect("peers_json must return valid JSON");
+            assert!(parsed.is_array(), "peers JSON must be an array");
+
+            // Must not panic now that a node is running (the buggy order
+            // panicked here even with the runtime existing, from this thread).
+            retry_peers_now();
+
+            stop_current();
+            assert!(!RUNNING.load(Ordering::SeqCst));
+        });
+        handle.join().expect("non-runtime thread must not panic");
     }
 
     // -----------------------------------------------------------------------
