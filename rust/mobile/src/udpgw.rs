@@ -78,6 +78,7 @@ pub fn build_udp_datagram(src: Ipv6Addr, sport: u16, payload: &[u8]) -> Vec<u8> 
 /// A running UDP gateway. Dropping it does not stop the tasks; call
 /// [`UdpGateway::shutdown`].
 pub struct UdpGateway {
+    #[allow(dead_code)]
     local_addr: SocketAddr,
     stop: tokio::sync::watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -85,6 +86,7 @@ pub struct UdpGateway {
 
 impl UdpGateway {
     /// Address actually bound (useful when port 0 was requested).
+    #[allow(dead_code)]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }

@@ -398,6 +398,7 @@ pub async fn resolve_aaaa(cfg: &RelayConfig, name: &str) -> Option<Ipv6Addr> {
 /// In this mode the app does not run its own VPN, so RethinkDNS points its
 /// "proxy DNS" at this socket; the listener needs no `RelayConfig.addr`.
 pub struct DnsListener {
+    #[allow(dead_code)]
     local_addr: SocketAddr,
     stop: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -405,6 +406,7 @@ pub struct DnsListener {
 
 impl DnsListener {
     /// Address actually bound (useful when port 0 was requested).
+    #[allow(dead_code)]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
