@@ -133,8 +133,9 @@ object DhtdnsManager {
         running.set(true)
         restartThread = thread(name = "dhtdns") {
             while (gen == generation) {
+                var p: Process? = null
                 try {
-                    val p = ProcessBuilder(binary(appContext).path, "run", "--config", cfg.path)
+                    p = ProcessBuilder(binary(appContext).path, "run", "--config", cfg.path)
                         .directory(File(appContext.filesDir, "dhtdns"))
                         .redirectErrorStream(true)
                         .start()
@@ -148,7 +149,9 @@ object DhtdnsManager {
                 } catch (e: Exception) {
                     Log.i(TAG, "dhtdns process error: $e")
                 } finally {
-                    process = null
+                    if (process === p) {
+                        process = null
+                    }
                 }
                 if (gen != generation) {
                     break
@@ -159,7 +162,9 @@ object DhtdnsManager {
                     break
                 }
             }
-            running.set(false)
+            if (gen == generation) {
+                running.set(false)
+            }
         }
     }
 
