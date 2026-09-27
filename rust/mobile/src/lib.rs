@@ -9,6 +9,8 @@
 //! does with `iprwc.Write` / `iprwc.Read`.
 
 mod dns_relay;
+mod netstack;
+mod socks;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};

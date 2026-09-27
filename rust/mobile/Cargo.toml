@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.21"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
 toml = "1"
 serde_json = "1"
 hex = "0.4"
@@ -18,3 +18,4 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "ansi", "std"] }
 yggdrasil = { path = "../yggdrasil-ng/crates/yggdrasil", default-features = false, features = ["ctl", "ws", "quic"] }
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp", "socket-udp", "log"] }
