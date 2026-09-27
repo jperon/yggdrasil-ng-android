@@ -9,7 +9,7 @@
     <string name="dhtdns_peers">Pairs</string>
     <string name="dhtdns_peers_hint">[adresse]:port, un par ligne</string>
     <string name="dhtdns_hint">Pris en compte au prochain démarrage du VPN. Quand dhtdns est actif, tout le DNS passe par le relais local : la zone vers dhtdns, le reste vers les DNS configurés ou ceux du réseau.</string>
-    <string name="dhtdns_socks_hint">En mode SOCKS, configurez votre VPN (ex. RethinkDNS) : proxy SOCKS5 127.0.0.1:%1$s, proxy DNS 127.0.0.1:5353, et excluez cette application de ce VPN.</string>
+    <string name="dhtdns_socks_hint">En mode SOCKS, configurez votre VPN (ex. RethinkDNS) : proxy SOCKS5 127.0.0.1:%1$s, proxy DNS 127.0.0.1:5553, et excluez cette application de ce VPN.</string>
     <string name="dhtdns_relay">Serveur DNS du relais</string>
     <string name="dhtdns_relay_stopped">%1$s (VPN arrêté)</string>
     <string name="dhtdns_relay_hint">Pour les outils qui n\'utilisent pas le DNS d\'Android (ex. dig dans Termux) : nameserver %1$s dans leur resolv.conf.</string>

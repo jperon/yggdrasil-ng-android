@@ -26,7 +26,8 @@ object DhtdnsManager {
     const val DHTDNS_DNS_PORT = 8053
     const val DHTDNS_GATEWAY = "[::1]:5355"
     const val DHTDNS_MESH_PORT = 5354
-    const val SOCKS_DNS_LISTEN = "127.0.0.1:5353"
+    // Pas 5353, qui est le port mDNS du système.
+    const val SOCKS_DNS_LISTEN = "127.0.0.1:5553"
 
     private val NAME_RE = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
     private val PSK_RE = Regex("^[0-9a-fA-F]{64}$")
