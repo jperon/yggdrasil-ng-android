@@ -1,0 +1,349 @@
+//! Local DNS relay for the Android VPN.
+//!
+//! Android cannot bind port 53, so the VPN advertises a virtual resolver
+//! address `R = <subnet /64>::53` (inside `200::/7`, hence routed through the
+//! TUN). `sendBuffer` intercepts UDP/53 packets destined to `R` and hands them
+//! to an async task which forwards the query either to the local dhtdns
+//! resolver (`127.0.0.1:<port>`) for names inside the configured zone, or to
+//! the configured upstream resolvers otherwise. The response is rebuilt as an
+//! IPv6/UDP packet sourced from `R:53` and injected back towards the TUN via a
+//! clone of the reader's channel sender.
+//!
+//! This module holds the testable pure helpers (address parsing, UDP/IPv6
+//! parsing and building, DNS QNAME extraction, zone matching) plus the shared
+//! relay configuration state.
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Runtime configuration of the relay, installed from JNI.
+#[derive(Clone)]
+pub struct RelayConfig {
+    /// Virtual resolver address (`<subnet>::53`), inside the TUN route.
+    pub addr: Ipv6Addr,
+    /// Zone whose names are answered by dhtdns (lowercase, no trailing dot).
+    pub zone: String,
+    /// Local dhtdns UDP endpoint (usually `127.0.0.1:<port>`).
+    pub dhtdns: SocketAddr,
+    /// Upstream resolvers tried in order for out-of-zone names.
+    pub upstreams: Vec<IpAddr>,
+}
+
+/// Global relay configuration. `None` means the relay is disabled and every
+/// packet follows the normal mesh path unchanged.
+pub static RELAY: Mutex<Option<RelayConfig>> = Mutex::new(None);
+
+/// Snapshot the current relay configuration, cloning it so the lock is not
+/// held while the (possibly slow) network work happens.
+pub fn snapshot() -> Option<RelayConfig> {
+    RELAY.lock().unwrap().clone()
+}
+
+/// Disable the relay (on node stop).
+pub fn clear() {
+    *RELAY.lock().unwrap() = None;
+}
+
+/// Turn a `/64` subnet string such as `"300:1234:5678:9abc::/64"` into the
+/// virtual resolver address `300:1234:5678:9abc::53`. Returns `None` when the
+/// subnet is empty or unparseable.
+pub fn relay_address(subnet: &str) -> Option<Ipv6Addr> {
+    let prefix = subnet.split('/').next()?.trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    let base: Ipv6Addr = prefix.parse().ok()?;
+    let mut octets = [0u8; 16];
+    // Keep only the /64 prefix, then fix the low 16 bits to the hextet 0x53
+    // (the address ends in `::53`).
+    octets[..8].copy_from_slice(&base.octets()[..8]);
+    octets[15] = 0x53;
+    Some(Ipv6Addr::from(octets))
+}
+
+/// Parse a bare IPv6/UDP packet with no extension headers. Returns the source
+/// address, the UDP source port and the UDP payload, or `None` when the packet
+/// is truncated or does not match `dst`/`dport`.
+pub fn parse_udp6_to(pkt: &[u8], dst: Ipv6Addr, dport: u16) -> Option<(Ipv6Addr, u16, &[u8])> {
+    if pkt.len() < 40 {
+        return None;
+    }
+    if pkt[0] >> 4 != 6 {
+        return None;
+    }
+    // No extension headers: UDP must be the immediate next header.
+    if pkt[6] != 17 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    if payload_len < 8 || pkt.len() < 40 + payload_len {
+        return None;
+    }
+
+    let mut src = [0u8; 16];
+    src.copy_from_slice(&pkt[8..24]);
+    let src = Ipv6Addr::from(src);
+
+    let mut d = [0u8; 16];
+    d.copy_from_slice(&pkt[24..40]);
+    let packet_dst = Ipv6Addr::from(d);
+    if packet_dst != dst {
+        return None;
+    }
+
+    let udp = &pkt[40..40 + payload_len];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let udp_dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if udp_dport != dport {
+        return None;
+    }
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if udp_len < 8 || udp_len > payload_len {
+        return None;
+    }
+    Some((src, sport, &udp[8..udp_len]))
+}
+
+/// Extract the QNAME of the first question from a DNS message. Compression
+/// pointers are rejected (they must not appear in a question), and all length
+/// bounds are checked so a truncated message yields `None` instead of a panic.
+pub fn query_name(dns: &[u8]) -> Option<String> {
+    if dns.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([dns[4], dns[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+
+    let mut pos = 12usize;
+    let mut labels: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    loop {
+        if pos >= dns.len() {
+            return None;
+        }
+        let len = dns[pos] as usize;
+        if len == 0 {
+            break;
+        }
+        // Top two bits set => compression pointer; not allowed in the question.
+        if len & 0xC0 != 0 || len > 63 {
+            return None;
+        }
+        pos += 1;
+        if pos + len > dns.len() {
+            return None;
+        }
+        total += len;
+        if total > 253 {
+            return None;
+        }
+        let label = std::str::from_utf8(&dns[pos..pos + len]).ok()?;
+        labels.push(label);
+        pos += len;
+    }
+    Some(labels.join("."))
+}
+
+/// Whether `name` belongs to `zone`: equal to it, or a label-boundary suffix.
+/// Comparison is ASCII case-insensitive and ignores a trailing dot.
+pub fn in_zone(name: &str, zone: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    let zone = zone.trim_end_matches('.');
+    if zone.is_empty() {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(zone) {
+        return true;
+    }
+    let name_l = name.to_ascii_lowercase();
+    let zone_l = zone.to_ascii_lowercase();
+    name_l.len() > zone_l.len() && name_l.ends_with(&format!(".{}", zone_l))
+}
+
+/// One's-complement sum of a byte string, big-endian 16-bit words, with a
+/// zero-padded final byte.
+fn ones_complement_sum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let [b] = chunks.remainder() {
+        sum += (*b as u32) << 8;
+    }
+    sum
+}
+
+/// Fold carries down to 16 bits (without the final complement).
+fn fold(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// UDP checksum over the IPv6 pseudo-header (RFC 8200 §8.1) and the UDP
+/// segment (whose checksum field is included, initially zero).
+fn udp6_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp: &[u8]) -> u16 {
+    let mut sum = ones_complement_sum(&src.octets());
+    sum += ones_complement_sum(&dst.octets());
+    let len = udp.len() as u32;
+    sum += (len >> 16) + (len & 0xFFFF);
+    sum += 17; // next header = UDP, 32-bit pseudo-header word 0x00000011
+    sum += ones_complement_sum(udp);
+    let csum = !fold(sum);
+    // RFC 768: a computed zero checksum is transmitted as 0xFFFF.
+    if csum == 0 { 0xFFFF } else { csum }
+}
+
+/// Build a bare IPv6/UDP packet (no extension headers, hop limit 64) with a
+/// correct UDP checksum.
+pub fn build_udp6(
+    src: Ipv6Addr,
+    sport: u16,
+    dst: Ipv6Addr,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let mut pkt = vec![0u8; 40 + udp_len];
+    pkt[0] = 0x60; // version 6
+    pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[6] = 17; // next header UDP
+    pkt[7] = 64; // hop limit
+    pkt[8..24].copy_from_slice(&src.octets());
+    pkt[24..40].copy_from_slice(&dst.octets());
+
+    let udp = &mut pkt[40..];
+    udp[0..2].copy_from_slice(&sport.to_be_bytes());
+    udp[2..4].copy_from_slice(&dport.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[8..].copy_from_slice(payload);
+    let csum = udp6_checksum(src, dst, udp);
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+/// Send `query` to `server` over UDP and wait up to `timeout` for one reply.
+async fn udp_exchange(server: SocketAddr, query: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+    let bind = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let sock = tokio::net::UdpSocket::bind(bind).await.ok()?;
+    sock.send_to(query, server).await.ok()?;
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
+/// Handle one intercepted query and inject the reply (if any) into the VPN
+/// pipeline. Runs as a spawned task, so it never blocks `sendBuffer`.
+///
+/// In-zone names are resolved by dhtdns only; out-of-zone names go to the
+/// upstream list, each attempted for up to 2 s before moving to the next.
+pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Sender<Vec<u8>>) {
+    let Some((src, sport, payload)) = parse_udp6_to(&pkt, cfg.addr, 53) else {
+        return;
+    };
+    let query = payload.to_vec();
+
+    let response = match query_name(&query) {
+        Some(name) if in_zone(&name, &cfg.zone) => {
+            udp_exchange(cfg.dhtdns, &query, Duration::from_secs(2)).await
+        }
+        Some(_) => {
+            let mut found = None;
+            for upstream in &cfg.upstreams {
+                let server = SocketAddr::new(*upstream, 53);
+                if let Some(reply) = udp_exchange(server, &query, Duration::from_secs(2)).await {
+                    found = Some(reply);
+                    break;
+                }
+            }
+            found
+        }
+        None => None,
+    };
+
+    if let Some(payload) = response {
+        let out = build_udp6(cfg.addr, 53, src, sport, &payload);
+        let _ = inject.send(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_address_from_subnet() {
+        let a = relay_address("300:1234:5678:9abc::/64").expect("valid subnet");
+        assert_eq!(a, "300:1234:5678:9abc::53".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(relay_address(""), None);
+        assert_eq!(relay_address("not-an-address"), None);
+    }
+
+    #[test]
+    fn build_parse_roundtrip() {
+        let src: Ipv6Addr = "200:aaaa:bbbb:cccc::1".parse().unwrap();
+        let dst: Ipv6Addr = "300:1234:5678:9abc::53".parse().unwrap();
+        let payload = b"\x12\x34\x01\x00hello".as_slice();
+        let pkt = build_udp6(src, 44444, dst, 53, payload);
+
+        let (p_src, p_sport, p_payload) = parse_udp6_to(&pkt, dst, 53).expect("parses back");
+        assert_eq!(p_src, src);
+        assert_eq!(p_sport, 44444);
+        assert_eq!(p_payload, payload);
+
+        // Next header != UDP (17) must be rejected.
+        let mut tcp = pkt.clone();
+        tcp[6] = 6;
+        assert_eq!(parse_udp6_to(&tcp, dst, 53), None);
+
+        // Truncated packet must not panic, only return None.
+        assert_eq!(parse_udp6_to(&pkt[..30], dst, 53), None);
+        assert_eq!(parse_udp6_to(&pkt[..pkt.len() - 1], dst, 53), None);
+    }
+
+    #[test]
+    fn udp6_checksum_is_valid() {
+        let src: Ipv6Addr = "300:1234:5678:9abc::53".parse().unwrap();
+        let dst: Ipv6Addr = "200:1:2:3:4:5:6:7".parse().unwrap();
+        let pkt = build_udp6(src, 53, dst, 5555, b"some dns answer bytes");
+        let udp = &pkt[40..];
+
+        let mut sum = ones_complement_sum(&src.octets());
+        sum += ones_complement_sum(&dst.octets());
+        let len = udp.len() as u32;
+        sum += (len >> 16) + (len & 0xFFFF);
+        sum += 17;
+        sum += ones_complement_sum(udp);
+        assert_eq!(fold(sum), 0xFFFF);
+    }
+
+    #[test]
+    fn query_name_extracts_first_question() {
+        let mut dns = vec![0u8; 12];
+        dns[5] = 1; // qdcount = 1
+        dns.extend_from_slice(&[5, b'p', b'e', b'r', b'o', b'n', 1, b'y', 0]);
+        dns.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // type A, class IN
+        assert_eq!(query_name(&dns).as_deref(), Some("peron.y"));
+
+        // Truncated inside the first label.
+        assert_eq!(query_name(&dns[..16]), None);
+        // Too short for a DNS header.
+        assert_eq!(query_name(&[0u8; 5]), None);
+    }
+
+    #[test]
+    fn zone_matching() {
+        assert!(in_zone("peron.y", "y"));
+        assert!(in_zone("Peron.Y", "y"));
+        assert!(in_zone("y", "y"));
+        assert!(!in_zone("example.com", "y"));
+        assert!(!in_zone("xy", "y"));
+    }
+}
