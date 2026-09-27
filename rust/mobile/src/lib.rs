@@ -410,9 +410,18 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_retry
     if !RUNNING.load(Ordering::SeqCst) {
         return;
     }
-    let guard = NODE.lock().unwrap();
-    if let Some(node) = guard.as_ref() {
-        runtime().block_on(node.core.retry_peers_now());
+    // Clone the core out and drop `NODE` before the `block_on`: holding the
+    // node lock across an await parks every other JNI entry point behind us.
+    let core = NODE.lock().unwrap().as_ref().map(|node| node.core.clone());
+    let Some(core) = core else {
+        return;
+    };
+    match runtime().block_on(tokio::time::timeout(
+        Duration::from_secs(5),
+        core.retry_peers_now(),
+    )) {
+        Ok(()) => {}
+        Err(_) => tracing::warn!("retryPeersNow: timed out after 5s"),
     }
 }
 
@@ -449,8 +458,14 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendB
         }
     }
 
-    let guard = NODE.lock().unwrap();
-    match guard.as_ref().and_then(|n| n.writer_tx.as_ref()) {
+    // Clone the sender under `NODE`, release the lock, then `try_send` (the
+    // sender clone is cheap and the bounded channel drops when full).
+    let tx = NODE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|n| n.writer_tx.clone());
+    match tx {
         Some(tx) => {
             if tx.try_send(pkt).is_ok() {
                 JNI_TRUE
@@ -511,11 +526,23 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getPe
 }
 
 fn peers_json() -> String {
-    let guard = NODE.lock().unwrap();
-    let Some(node) = guard.as_ref() else {
-        return "[]".to_string();
+    // Clone the core out and drop `NODE` before the `block_on`: `get_peers`
+    // can wait on link/router locks, and holding `NODE` across it starves
+    // every other JNI entry point (observed: recvBuffer stuck on the mutex).
+    let core = match NODE.lock().unwrap().as_ref() {
+        Some(node) => node.core.clone(),
+        None => return "[]".to_string(),
     };
-    let peers = runtime().block_on(node.core.get_peers());
+    let peers = match runtime().block_on(tokio::time::timeout(
+        Duration::from_secs(2),
+        core.get_peers(),
+    )) {
+        Ok(peers) => peers,
+        Err(_) => {
+            tracing::warn!("get_peers: timed out after 2s");
+            Vec::new()
+        }
+    };
     let arr: Vec<serde_json::Value> = peers
         .into_iter()
         .map(|p| {
@@ -716,39 +743,63 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
         }
     };
 
-    let mut guard = NODE.lock().unwrap();
-    let Some(node) = guard.as_mut() else {
-        tracing::warn!("startSocks: no node running");
-        return JNI_FALSE;
+    // Take the handles we need under a short lock, then drop `NODE` before any
+    // `block_on`. Holding it across `Netstack::new`/`SocksServer::start` would
+    // freeze every other JNI call for the lifetime of those awaits.
+    let (core, rwc, netstack_slot, cached_netstack) = {
+        let mut guard = NODE.lock().unwrap();
+        let Some(node) = guard.as_mut() else {
+            tracing::warn!("startSocks: no node running");
+            return JNI_FALSE;
+        };
+        // A previous server, if any, is replaced.
+        if let Some(server) = node.socks.take() {
+            server.shutdown();
+        }
+        let cached = node.netstack_slot.lock().unwrap().clone();
+        (
+            node.core.clone(),
+            node.rwc.clone(),
+            node.netstack_slot.clone(),
+            cached,
+        )
     };
 
-    // A previous server, if any, is replaced.
-    if let Some(server) = node.socks.take() {
-        server.shutdown();
-    }
-
-    let netstack = match node.netstack_slot.lock().unwrap().clone() {
+    let netstack = match cached_netstack {
         Some(netstack) => netstack,
         None => {
-            let address = Ipv6Addr::from(node.core.address().0);
-            let mtu = node.core.mtu() as usize;
-            let rwc = node.rwc.clone();
+            let address = Ipv6Addr::from(core.address().0);
+            let mtu = core.mtu() as usize;
             let netstack = runtime().block_on(async move { Netstack::new(rwc, address, mtu) });
-            *node.netstack_slot.lock().unwrap() = Some(netstack.clone());
+            *netstack_slot.lock().unwrap() = Some(netstack.clone());
             netstack
         }
     };
 
-    match runtime().block_on(SocksServer::start(addr, netstack.clone())) {
-        Ok(server) => {
+    let server = match runtime().block_on(SocksServer::start(addr, netstack.clone())) {
+        Ok(server) => server,
+        Err(e) => {
+            tracing::error!("startSocks: {}", e);
+            if let Some(netstack) = netstack_slot.lock().unwrap().take() {
+                netstack.shutdown();
+            }
+            return JNI_FALSE;
+        }
+    };
+
+    // The node may have been stopped while we were awaiting; re-check before
+    // publishing the server.
+    let mut guard = NODE.lock().unwrap();
+    match guard.as_mut() {
+        Some(node) => {
             node.port = server.local_addr().port();
             node.socks = Some(server);
             tracing::info!("SOCKS5 listening on {}", addr_str);
             JNI_TRUE
         }
-        Err(e) => {
-            tracing::error!("startSocks: {}", e);
-            if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
+        None => {
+            server.shutdown();
+            if let Some(netstack) = netstack_slot.lock().unwrap().take() {
                 netstack.shutdown();
             }
             JNI_FALSE
