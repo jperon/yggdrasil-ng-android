@@ -13,21 +13,28 @@
 //! parsing and building, DNS QNAME extraction, zone matching) plus the shared
 //! relay configuration state.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::Duration;
 
 /// Runtime configuration of the relay, installed from JNI.
+///
+/// `addr` only makes sense in VPN mode, where `sendBuffer` intercepts packets
+/// destined to the virtual resolver: it is `Some` there, `None` in SOCKS mode
+/// (the local DNS listener never builds IPv6 packets). `resolve` and the
+/// CONNECT-by-name resolver ignore it entirely.
 #[derive(Clone)]
 pub struct RelayConfig {
     /// Virtual resolver address (`<subnet>::53`), inside the TUN route.
-    pub addr: Ipv6Addr,
+    pub addr: Option<Ipv6Addr>,
     /// Zone whose names are answered by dhtdns (lowercase, no trailing dot).
     pub zone: String,
     /// Local dhtdns UDP endpoint (usually `127.0.0.1:<port>`).
     pub dhtdns: SocketAddr,
-    /// Upstream resolvers tried in order for out-of-zone names.
-    pub upstreams: Vec<IpAddr>,
+    /// Upstream resolvers tried in order for out-of-zone names. The JNI entry
+    /// point installs them on UDP port 53; the explicit port here keeps the
+    /// out-of-zone path testable without binding a privileged port.
+    pub upstreams: Vec<SocketAddr>,
 }
 
 /// Global relay configuration. `None` means the relay is disabled and every
@@ -239,26 +246,20 @@ async fn udp_exchange(server: SocketAddr, query: &[u8], timeout: Duration) -> Op
     }
 }
 
-/// Handle one intercepted query and inject the reply (if any) into the VPN
-/// pipeline. Runs as a spawned task, so it never blocks `sendBuffer`.
+/// Resolve one raw DNS query: zone choice and UDP exchange, shared by the VPN
+/// relay and the SOCKS-mode listener.
 ///
 /// In-zone names are resolved by dhtdns only; out-of-zone names go to the
 /// upstream list, each attempted for up to 2 s before moving to the next.
-pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Sender<Vec<u8>>) {
-    let Some((src, sport, payload)) = parse_udp6_to(&pkt, cfg.addr, 53) else {
-        return;
-    };
-    let query = payload.to_vec();
-
-    let response = match query_name(&query) {
+pub async fn resolve(cfg: &RelayConfig, query: &[u8]) -> Option<Vec<u8>> {
+    match query_name(query) {
         Some(name) if in_zone(&name, &cfg.zone) => {
-            udp_exchange(cfg.dhtdns, &query, Duration::from_secs(2)).await
+            udp_exchange(cfg.dhtdns, query, Duration::from_secs(2)).await
         }
         Some(_) => {
             let mut found = None;
-            for upstream in &cfg.upstreams {
-                let server = SocketAddr::new(*upstream, 53);
-                if let Some(reply) = udp_exchange(server, &query, Duration::from_secs(2)).await {
+            for server in &cfg.upstreams {
+                if let Some(reply) = udp_exchange(*server, query, Duration::from_secs(2)).await {
                     found = Some(reply);
                     break;
                 }
@@ -266,10 +267,22 @@ pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Send
             found
         }
         None => None,
-    };
+    }
+}
 
-    if let Some(payload) = response {
-        let out = build_udp6(cfg.addr, 53, src, sport, &payload);
+/// Handle one intercepted query and inject the reply (if any) into the VPN
+/// pipeline. Runs as a spawned task, so it never blocks `sendBuffer`.
+pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Sender<Vec<u8>>) {
+    let Some(addr) = cfg.addr else {
+        return;
+    };
+    let Some((src, sport, payload)) = parse_udp6_to(&pkt, addr, 53) else {
+        return;
+    };
+    let query = payload.to_vec();
+
+    if let Some(payload) = resolve(&cfg, &query).await {
+        let out = build_udp6(addr, 53, src, sport, &payload);
         let _ = inject.send(out);
     }
 }

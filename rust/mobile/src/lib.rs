@@ -449,12 +449,14 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendB
     // packet must NOT go into the mesh: it is handled asynchronously and
     // resumes its life through `recvBuffer` once the answer is ready.
     if let Some(cfg) = dns_relay::snapshot() {
-        if dns_relay::parse_udp6_to(&pkt, cfg.addr, 53).is_some() {
-            let inject = NODE.lock().unwrap().as_ref().map(|n| n.java_tx.clone());
-            if let Some(inject) = inject {
-                runtime().spawn(dns_relay::relay(cfg, pkt, inject));
+        if let Some(addr) = cfg.addr {
+            if dns_relay::parse_udp6_to(&pkt, addr, 53).is_some() {
+                let inject = NODE.lock().unwrap().as_ref().map(|n| n.java_tx.clone());
+                if let Some(inject) = inject {
+                    runtime().spawn(dns_relay::relay(cfg, pkt, inject));
+                }
+                return JNI_TRUE;
             }
-            return JNI_TRUE;
         }
     }
 
@@ -630,12 +632,13 @@ fn set_dns_relay(zone: String, dhtdns_port: i32, upstreams: String) -> bool {
         return false;
     }
     let dhtdns = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dhtdns_port as u16);
-    let upstreams: Vec<IpAddr> = upstreams
+    let upstreams: Vec<SocketAddr> = upstreams
         .split(',')
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, 53))
         .collect();
     *dns_relay::RELAY.lock().unwrap() = Some(dns_relay::RelayConfig {
-        addr,
+        addr: Some(addr),
         zone,
         dhtdns,
         upstreams,
