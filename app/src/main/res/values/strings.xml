@@ -100,4 +100,24 @@
     <string name="main_socks_proxy">SOCKS5 proxy</string>
     <string name="main_socks_disabled">Not enabled</string>
     <string name="main_socks_enabled">Enabled</string>
+    <string name="settings_dhtdns">dhtdns (peer-to-peer DNS)</string>
+    <string name="dhtdns_activity_title">dhtdns</string>
+    <string name="dhtdns_section">dhtdns</string>
+    <string name="dhtdns_enable">Enable dhtdns</string>
+    <string name="dhtdns_name">Host name</string>
+    <string name="dhtdns_zone">Zone</string>
+    <string name="dhtdns_psk">PSK</string>
+    <string name="dhtdns_peers">Peers</string>
+    <string name="dhtdns_peers_hint">[address]:port, one per line</string>
+    <string name="dhtdns_hint">Takes effect the next time the VPN starts. While dhtdns is active, all DNS goes through the local relay: the zone to dhtdns, the rest to the configured DNS servers or those of the network.</string>
+    <string name="dhtdns_status">Status</string>
+    <string name="dhtdns_status_running">Running</string>
+    <string name="dhtdns_status_stopped">Stopped</string>
+    <string name="dhtdns_status_unavailable">Unavailable on this architecture</string>
+    <string name="dhtdns_status_invalid">Validation error: %s</string>
+    <string name="dhtdns_log">Log</string>
+    <string name="dhtdns_invalid_name">Must be a lowercase label (letters, digits, hyphens)</string>
+    <string name="dhtdns_invalid_zone">Must be a lowercase label (letters, digits, hyphens)</string>
+    <string name="dhtdns_invalid_psk">Must be 64 hexadecimal characters</string>
+    <string name="dhtdns_invalid_peer">Invalid peer: %s</string>
 </resources>
