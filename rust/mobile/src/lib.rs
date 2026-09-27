@@ -85,12 +85,89 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 fn init_logging() {
     static LOG_INIT: Once = Once::new();
     LOG_INIT.call_once(|| {
-        let _ = tracing_subscriber::fmt()
+        let builder = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(std::io::stderr)
-            .try_init();
+            .with_max_level(tracing::Level::INFO);
+        // On Android, stderr is invisible: forward to logcat instead. Host
+        // builds and tests keep stderr so their output stays observable.
+        #[cfg(target_os = "android")]
+        let builder = builder.with_writer(android_log::AndroidLog);
+        #[cfg(not(target_os = "android"))]
+        let builder = builder.with_writer(std::io::stderr);
+        let _ = builder.try_init();
     });
+}
+
+/// `tracing` writer that forwards each formatted log line to Android's logcat
+/// (tag `yggdrasil`) through `liblog`. One `__android_log_write` call per line.
+#[cfg(target_os = "android")]
+mod android_log {
+    use std::ffi::CString;
+    use std::io::{self, Write};
+    use std::os::raw::{c_char, c_int};
+
+    /// `android_LogPriority` value for `ANDROID_LOG_INFO`; also what the
+    /// default subscriber level filters on.
+    const ANDROID_LOG_INFO: c_int = 4;
+    const LOG_TAG: &str = "yggdrasil";
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    /// Emit one line, dropping any embedded NUL that would truncate the C
+    /// string instead of panicking.
+    fn write_line(line: &[u8]) {
+        let mut text: Vec<u8> = line.iter().copied().filter(|&b| b != 0).collect();
+        text.push(0);
+        let tag = CString::new(LOG_TAG).expect("static tag has no NUL");
+        // SAFETY: `tag` and `text` are valid NUL-terminated C strings that
+        // outlive the call, which only reads them.
+        unsafe {
+            __android_log_write(
+                ANDROID_LOG_INFO,
+                tag.as_ptr(),
+                text.as_ptr() as *const c_char,
+            );
+        }
+    }
+
+    /// `MakeWriter` handed to `tracing_subscriber`.
+    #[derive(Clone, Copy)]
+    pub struct AndroidLog;
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AndroidLog {
+        type Writer = AndroidLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            AndroidLogWriter { buf: Vec::new() }
+        }
+    }
+
+    /// Buffers partial writes and emits one logcat line per `\n`.
+    pub struct AndroidLogWriter {
+        buf: Vec<u8>,
+    }
+
+    impl Write for AndroidLogWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                write_line(&line[..line.len() - 1]);
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if !self.buf.is_empty() {
+                let line = std::mem::take(&mut self.buf);
+                write_line(&line);
+            }
+            Ok(())
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
