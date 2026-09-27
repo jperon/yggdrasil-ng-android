@@ -185,7 +185,7 @@ open class PacketTunnelProvider: VpnService() {
         }
 
         if (dhtdnsActive) {
-            dhtdnsRelay?.let { DhtdnsManager.start(this, it) }
+            DhtdnsManager.start(this, address)
         }
 
         readerStream = FileInputStream(parcel.fileDescriptor)

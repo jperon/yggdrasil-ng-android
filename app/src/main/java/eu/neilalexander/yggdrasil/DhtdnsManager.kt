@@ -38,7 +38,7 @@ object DhtdnsManager {
     private var process: Process? = null
 
     @Volatile
-    private var stopRequested = false
+    private var generation = 0
 
     private var restartThread: Thread? = null
 
@@ -124,17 +124,25 @@ object DhtdnsManager {
         if (!isEnabled(appContext) || !isAvailable(appContext) || validate(appContext) != null) {
             return
         }
+        if (restartThread != null) {
+            stop()
+        }
         val cfg = writeConfig(appContext, address)
-        stopRequested = false
+        generation++
+        val gen = generation
         running.set(true)
         restartThread = thread(name = "dhtdns") {
-            while (!stopRequested) {
+            while (gen == generation) {
                 try {
                     val p = ProcessBuilder(binary(appContext).path, "run", "--config", cfg.path)
                         .directory(File(appContext.filesDir, "dhtdns"))
                         .redirectErrorStream(true)
                         .start()
                     process = p
+                    if (gen != generation) {
+                        p.destroy()
+                        break
+                    }
                     readOutput(p)
                     p.waitFor()
                 } catch (e: Exception) {
@@ -142,7 +150,7 @@ object DhtdnsManager {
                 } finally {
                     process = null
                 }
-                if (stopRequested) {
+                if (gen != generation) {
                     break
                 }
                 try {
@@ -176,7 +184,8 @@ object DhtdnsManager {
     }
 
     fun stop() {
-        stopRequested = true
+        generation++
+        restartThread?.interrupt()
         val p = process
         process = null
         if (p != null) {
