@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import android.util.Log
 import androidx.preference.PreferenceManager
 
@@ -20,7 +21,12 @@ class BootUpReceiver : BroadcastReceiver() {
         }
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
         if (!preferences.getBoolean(PREF_KEY_ENABLED, false)) {
-            Log.i(TAG, "Yggdrasil disabled, not starting service")
+            if (preferences.getBoolean(KEY_SOCKS_ENABLED, false)) {
+                Log.i(TAG, "SOCKS5 proxy enabled, starting SocksProxyService")
+                startSocksProxy(context)
+            } else {
+                Log.i(TAG, "Yggdrasil disabled, not starting service")
+            }
             return
         }
         Log.i(TAG, "Yggdrasil enabled, starting service")
@@ -35,6 +41,16 @@ class BootUpReceiver : BroadcastReceiver() {
             manager.notify(444, notification)
         } else {
             context.startService(serviceIntent)
+        }
+    }
+
+    private fun startSocksProxy(context: Context) {
+        val intent = Intent(context, SocksProxyService::class.java)
+        intent.action = SocksProxyService.ACTION_START
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
         }
     }
 }

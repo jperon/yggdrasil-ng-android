@@ -163,6 +163,9 @@ class MainActivity : AppCompatActivity() {
             enableSocks.isChecked = socksEnabled
         }
         updateSocksStatus(socksEnabled)
+        if (socksEnabled && !preferences.getBoolean(PREF_KEY_ENABLED, false)) {
+            SocksProxyService.start(this)
+        }
         val serverString = preferences.getString(KEY_DNS_SERVERS, "")
         if (serverString!!.isNotEmpty()) {
             val servers = serverString.split(",")
