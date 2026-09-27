@@ -14,12 +14,13 @@ mod socks;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, mpsc};
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
 use jni::JNIEnv;
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jint, jstring};
 
 use yggdrasil::address::addr_for_key;
 use yggdrasil::config::Config;
@@ -50,17 +51,22 @@ static NODE: Mutex<Option<Node>> = Mutex::new(None);
 /// Convenience flag mirroring `NODE.is_some()`, readable without the lock.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Mesh -> Java receiver, kept out of `NODE` so `recvBuffer` can wait on it
+/// without ever touching the global node lock. Installed in `build_node`,
+/// taken (and dropped) in `stop_node`.
+static RX: Mutex<Option<mpsc::Receiver<Vec<u8>>>> = Mutex::new(None);
+
 /// Everything needed to bridge a running node to the Kotlin VPN threads.
 struct Node {
     core: Arc<Core>,
     rwc: Arc<ReadWriteCloser>,
-    /// Native reader task -> Java: packets coming out of the mesh.
-    rx_to_java: mpsc::Receiver<Vec<u8>>,
     /// Clone of the reader's sender, used by the DNS relay to inject replies
-    /// straight to `recvBuffer` (bypassing the mesh).
+    /// straight to `recvBuffer` (bypassing the mesh). The matching receiver
+    /// lives in the `RX` global, not here.
     java_tx: mpsc::Sender<Vec<u8>>,
-    /// Java -> native writer task: packets heading into the mesh.
-    writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    /// Java -> native writer task: packets heading into the mesh. Cloned out
+    /// under `NODE`, released, then `try_send`-ed.
+    writer_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     /// Background tasks spawned for this node (reader, writer, key seed).
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Active smoltcp stack shared with the reader task; `None` means the
@@ -246,8 +252,10 @@ async fn build_node(toml: String) -> Result<Node, String> {
 
     // Bridge channels. rx_to_java is unbounded (reader never blocks); the
     // Java-side queue is bounded so sendBuffer can drop instead of stalling.
+    // The writer queue is a *tokio* channel so its `recv().await` yields to the
+    // runtime instead of blocking a worker thread.
     let (tx_to_java, rx_to_java) = mpsc::channel::<Vec<u8>>();
-    let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
+    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
     // Slot shared with the reader task: when a netstack is installed (SOCKS
     // mode) the reader feeds it instead of the Java packet queue. Left `None`
@@ -267,34 +275,40 @@ async fn build_node(toml: String) -> Result<Node, String> {
                 Ok(pkt) => {
                     if let Some(netstack) = reader_slot.lock().unwrap().clone() {
                         netstack.inject(pkt);
-                    } else if tx_to_java.send(pkt.to_vec()).is_err() {
+                    } else if let Err(e) = tx_to_java.send(pkt.to_vec()) {
+                        tracing::warn!("mesh->Java reader stopped: receiver gone: {}", e);
                         break;
                     }
                 }
                 Err(e) => {
-                    tracing::trace!("RWC reader stopped: {}", e);
+                    tracing::warn!("RWC reader stopped: {}", e);
                     break;
                 }
             }
         }
     }));
 
-    // Writer: Java -> mesh. Errors end the loop (sendBuffer degrades to
-    // JNI_FALSE); matches the Go "_, _ = m.iprwc.Write(...)" semantics.
+    // Writer: Java -> mesh. `recv().await` yields to the runtime; the loop ends
+    // when all senders are dropped or a write fails (sendBuffer then degrades
+    // to JNI_FALSE); matches the Go "_, _ = m.iprwc.Write(...)" semantics.
     let writer_rwc = rwc.clone();
     tasks.push(tokio::spawn(async move {
-        while let Ok(pkt) = writer_rx.recv() {
+        while let Some(pkt) = writer_rx.recv().await {
             if let Err(e) = writer_rwc.write(&pkt).await {
-                tracing::trace!("RWC writer stopped: {}", e);
-                break;
+                tracing::warn!("RWC writer stopped: {}", e);
+                return;
             }
         }
+        tracing::warn!("Java->mesh writer stopped: all senders dropped");
     }));
+
+    // Hand the mesh -> Java receiver to `recvBuffer`. `build_node` runs before
+    // `NODE` is published, and `start_node` has already cleared any stale `RX`.
+    *RX.lock().unwrap() = Some(rx_to_java);
 
     Ok(Node {
         core,
         rwc,
-        rx_to_java,
         java_tx,
         writer_tx: Some(writer_tx),
         tasks,
@@ -330,6 +344,9 @@ fn stop_node(node: &mut Node) {
     for task in node.tasks.drain(..) {
         task.abort();
     }
+    // Drop the mesh -> Java receiver: a `recvBuffer` currently waiting on it
+    // wakes immediately instead of running out its 100 ms timeout.
+    RX.lock().unwrap().take();
     let core = node.core.clone();
     let rwc = node.rwc.clone();
     let close_res = runtime().block_on(async move {
@@ -451,12 +468,15 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_recvB
     _class: JClass,
     buf: JByteArray,
 ) -> jint {
+    // Never takes `NODE`: wait up to 100 ms on the dedicated receiver so an
+    // idle Kotlin writer thread parks in native code instead of spinning.
     let pkt = {
-        let guard = NODE.lock().unwrap();
+        let guard = RX.lock().unwrap();
         match guard.as_ref() {
-            Some(node) => match node.rx_to_java.try_recv() {
+            Some(rx) => match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(pkt) => Some(pkt),
-                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => None,
+                // Timeout or all senders gone: report "no packet right now".
+                Err(_) => None,
             },
             // Node stopped: no packets will ever arrive again.
             None => None,
