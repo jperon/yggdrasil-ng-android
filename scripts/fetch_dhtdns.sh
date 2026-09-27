@@ -9,7 +9,7 @@ set -euo pipefail
 # Seules arm64-v8a et x86_64 sont fournies : l'option dhtdns sera indisponible
 # sur armeabi-v7a / x86.
 
-DHTDNS="${DHTDNS:-/home/jacques/programmes/net/dhtdns-android}"
+DHTDNS="${DHTDNS:-$HOME/programmes/net/dhtdns}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JNILIBS="$ROOT/app/src/main/jniLibs"

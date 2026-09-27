@@ -23,3 +23,4 @@ rust/target/
 rust/mobile/target/
 rust/Cargo.lock
 /app/libs/
+*.ab
