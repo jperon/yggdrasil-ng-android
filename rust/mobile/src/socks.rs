@@ -241,8 +241,14 @@ pub enum Route {
 /// out-of-zone and follows the system resolver).
 pub fn route_for(address: &Address, zone: Option<&str>) -> Route {
     match address {
-        Address::Ipv6(ip) if is_mesh_prefix(ip) => Route::Mesh,
-        Address::Ipv4(_) | Address::Ipv6(_) => Route::Direct,
+        Address::Ipv4(_) => Route::Direct,
+        Address::Ipv6(_) => {
+            if is_mesh_address(address) {
+                Route::Mesh
+            } else {
+                Route::Direct
+            }
+        }
         Address::Domain(name) => match zone {
             Some(zone) if dns_relay::in_zone(name, zone) => Route::Dhtdns,
             _ => Route::System,
