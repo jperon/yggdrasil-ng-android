@@ -11,6 +11,7 @@ import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.PreferenceManager
 import eu.neilalexander.yggdrasil.YggStateReceiver.Companion.YGG_STATE_INTENT
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -113,7 +114,11 @@ open class PacketTunnelProvider: VpnService() {
             acquire()
         }
 
-        Log.d(TAG, config.getJSON().toString())
+        // Copy before masking: getJSON() returns the live object, and mutating
+        // it would persist the masked key back to yggdrasil.conf.
+        val logConfig = JSONObject(config.getJSON().toString())
+        logConfig.put("PrivateKey", "<masqué>")
+        Log.d(TAG, logConfig.toString())
         NativeBridge.start(config.getToml())
 
         val address = NativeBridge.getAddress()

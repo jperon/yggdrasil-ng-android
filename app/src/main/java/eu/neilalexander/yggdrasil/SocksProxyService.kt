@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import androidx.preference.PreferenceManager
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 const val KEY_SOCKS_ENABLED = "socks_enabled"
@@ -116,7 +117,11 @@ class SocksProxyService : Service() {
             ?: DEFAULT_SOCKS_PORT.toInt()
 
         try {
-            Log.d(TAG, config.getJSON().toString())
+            // Copy before masking: getJSON() returns the live object, and
+            // mutating it would persist the masked key back to yggdrasil.conf.
+            val logConfig = JSONObject(config.getJSON().toString())
+            logConfig.put("PrivateKey", "<masqué>")
+            Log.d(TAG, logConfig.toString())
             NativeBridge.start(config.getToml())
             NativeBridge.startSocks("127.0.0.1:$port")
             Log.i(TAG, "SOCKS5 proxy listening on ${NativeBridge.socksAddress()}")
