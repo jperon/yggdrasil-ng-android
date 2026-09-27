@@ -43,6 +43,11 @@ open class PacketTunnelProvider: VpnService() {
     private var writerStream: FileOutputStream? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    @Volatile
+    private var dhtdnsActive = false
+    private var dhtdnsRelay: String? = null
+    private var dhtdnsUpstreams: String? = null
+
     override fun onCreate() {
         super.onCreate()
         config = ConfigurationProxy(applicationContext)
@@ -136,13 +141,35 @@ open class PacketTunnelProvider: VpnService() {
         }
 
         val preferences = PreferenceManager.getDefaultSharedPreferences(this.baseContext)
-        val serverString = preferences.getString(KEY_DNS_SERVERS, "")
-        if (serverString!!.isNotEmpty()) {
-            val servers = serverString.split(",")
-            if (servers.isNotEmpty()) {
-                servers.forEach {
-                    Log.i(TAG, "Using DNS server $it")
-                    builder.addDnsServer(it)
+
+        dhtdnsActive = false
+        if (DhtdnsManager.isEnabled(this) &&
+            DhtdnsManager.isAvailable(this) &&
+            DhtdnsManager.validate(this) == null
+        ) {
+            val relay = NativeBridge.getDnsRelayAddress()
+            if (relay.isNotEmpty()) {
+                val upstreams = DhtdnsManager.upstreamServers(this)
+                NativeBridge.setDnsRelay(
+                    DhtdnsManager.zone(this), DhtdnsManager.DHTDNS_DNS_PORT, upstreams
+                )
+                Log.i(TAG, "Using dhtdns relay $relay (upstreams: $upstreams)")
+                builder.addDnsServer(relay)
+                dhtdnsRelay = relay
+                dhtdnsUpstreams = upstreams
+                dhtdnsActive = true
+            }
+        }
+
+        if (!dhtdnsActive) {
+            val serverString = preferences.getString(KEY_DNS_SERVERS, "")
+            if (serverString!!.isNotEmpty()) {
+                val servers = serverString.split(",")
+                if (servers.isNotEmpty()) {
+                    servers.forEach {
+                        Log.i(TAG, "Using DNS server $it")
+                        builder.addDnsServer(it)
+                    }
                 }
             }
         }
@@ -155,6 +182,10 @@ open class PacketTunnelProvider: VpnService() {
         if (parcel == null || !parcel.fileDescriptor.valid()) {
             stop()
             return
+        }
+
+        if (dhtdnsActive) {
+            dhtdnsRelay?.let { DhtdnsManager.start(this, it) }
         }
 
         readerStream = FileInputStream(parcel.fileDescriptor)
@@ -179,6 +210,12 @@ open class PacketTunnelProvider: VpnService() {
         if (!started.compareAndSet(true, false)) {
             return
         }
+
+        DhtdnsManager.stop()
+        NativeBridge.clearDnsRelay()
+        dhtdnsActive = false
+        dhtdnsRelay = null
+        dhtdnsUpstreams = null
 
         NativeBridge.stop()
 
@@ -236,6 +273,7 @@ open class PacketTunnelProvider: VpnService() {
             return
         }
         var lastStateUpdate = System.currentTimeMillis()
+        var lastDhtdnsUpdate = System.currentTimeMillis()
         updates@ while (started.get()) {
             val treeJSON = NativeBridge.getPeersJSON()
             if ((application as GlobalApplication).needUiUpdates()) {
@@ -264,6 +302,21 @@ open class PacketTunnelProvider: VpnService() {
                 intent.putExtra("state", state)
                 LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
                 lastStateUpdate = curTime
+            }
+
+            if (dhtdnsActive) {
+                val curDhtdnsTime = System.currentTimeMillis()
+                if (lastDhtdnsUpdate + 30000 < curDhtdnsTime) {
+                    lastDhtdnsUpdate = curDhtdnsTime
+                    val upstreams = DhtdnsManager.upstreamServers(this)
+                    if (upstreams != dhtdnsUpstreams) {
+                        NativeBridge.setDnsRelay(
+                            DhtdnsManager.zone(this), DhtdnsManager.DHTDNS_DNS_PORT, upstreams
+                        )
+                        dhtdnsUpstreams = upstreams
+                        Log.i(TAG, "Updated dhtdns upstreams: $upstreams")
+                    }
+                }
             }
 
             if (Thread.currentThread().isInterrupted) {
