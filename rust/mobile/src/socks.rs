@@ -1,25 +1,30 @@
-//! SOCKS5 server (RFC 1928) terminating TCP connections inside the mesh.
+//! SOCKS5 server (RFC 1928) acting as a direct Internet gateway plus a mesh
+//! entry point.
 //!
-//! Only the "no authentication" method is offered. CONNECT is supported for
-//! IPv6 destinations inside `200::/7` (forwarded to the netstack) and for
-//! domain names inside the configured zone, which are resolved to an AAAA
-//! record through dhtdns. IPv4, out-of-zone IPv6 and out-of-zone names are
-//! rejected as not allowed/unreachable, BIND as command not supported. UDP
-//! ASSOCIATE relays datagrams to and from the mesh.
+//! Only the "no authentication" method is offered. CONNECT routes each
+//! destination as follows: IPv6 inside `200::/7` is forwarded to the netstack
+//! (mesh); in-zone names are resolved to an AAAA record through dhtdns and
+//! then forwarded to the mesh; IPv4, out-of-zone IPv6 and out-of-zone names
+//! are connected to **directly** by the process (the host application is
+//! excluded from the external VPN, so its own sockets go straight to the
+//! network). This keeps the whole device online when another VPN points every
+//! application at this SOCKS proxy while excluding the app itself.
+//!
+//! UDP ASSOCIATE relays datagrams to the mesh for `200::/7` destinations and
+//! to direct UDP sockets for everything else (including DNS on port 53).
+//! BIND is reported as command not supported.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-
-use yggdrasil::address::is_valid_address;
+use tokio::task::JoinHandle;
 
 use crate::dns_relay;
 use crate::netstack::{Netstack, TcpConn};
-use crate::udpgw;
 
 pub const VERSION: u8 = 0x05;
 
@@ -36,7 +41,9 @@ pub const ATYP_IPV6: u8 = 0x04;
 
 pub const REP_SUCCEEDED: u8 = 0x00;
 pub const REP_GENERAL_FAILURE: u8 = 0x01;
+#[allow(dead_code)]
 pub const REP_NOT_ALLOWED: u8 = 0x02;
+pub const REP_NETWORK_UNREACHABLE: u8 = 0x03;
 pub const REP_HOST_UNREACHABLE: u8 = 0x04;
 pub const REP_CONNECTION_REFUSED: u8 = 0x05;
 pub const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
@@ -45,6 +52,9 @@ pub const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 /// How long a CONNECT attempt is allowed to take before being reported as a
 /// host-unreachable failure.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a system name lookup may take (CONNECT by out-of-zone name and
+/// domain-form UDP datagrams).
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Size of the buffers used by the two copy directions.
 const COPY_BUFFER: usize = 16 * 1024;
 
@@ -197,12 +207,113 @@ pub fn reply_with(rep: u8, addr: SocketAddr) -> Vec<u8> {
     }
 }
 
+/// True when the IPv6 address belongs to the mesh prefix `200::/7`. The prefix
+/// covers first bytes `0x02` and `0x03` (the first seven bits are `0000001`).
+pub fn is_mesh_prefix(ip: &Ipv6Addr) -> bool {
+    ip.octets()[0] & 0xfe == 0x02
+}
+
 /// True when the destination is an IPv6 address inside the mesh `200::/7`.
 pub fn is_mesh_address(addr: &Address) -> bool {
     match addr {
-        Address::Ipv6(ip) => is_valid_address(&ip.octets()),
+        Address::Ipv6(ip) => is_mesh_prefix(ip),
         _ => false,
     }
+}
+
+/// Where a CONNECT destination must be sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Route {
+    /// IPv6 inside `200::/7`: forwarded to the netstack.
+    Mesh,
+    /// Any other IP literal: connected to directly by this process.
+    Direct,
+    /// Domain name inside the configured dhtdns zone: resolved to AAAA then
+    /// forwarded to the mesh.
+    Dhtdns,
+    /// Any other domain name: resolved through the system resolver, then each
+    /// address is connected to (mesh if `200::/7`, direct otherwise).
+    System,
+}
+
+/// Decide how a CONNECT destination is routed. `zone` is the dhtdns zone, or
+/// `None` when no relay configuration is installed (every name is then
+/// out-of-zone and follows the system resolver).
+pub fn route_for(address: &Address, zone: Option<&str>) -> Route {
+    match address {
+        Address::Ipv6(ip) if is_mesh_prefix(ip) => Route::Mesh,
+        Address::Ipv4(_) | Address::Ipv6(_) => Route::Direct,
+        Address::Domain(name) => match zone {
+            Some(zone) if dns_relay::in_zone(name, zone) => Route::Dhtdns,
+            _ => Route::System,
+        },
+    }
+}
+
+/// Parse a SOCKS5 UDP request datagram (RFC 1928 §7). Returns the destination
+/// and the payload, or `None` on truncation, non-zero RSV or non-zero FRAG.
+/// Unlike [`crate::udpgw::parse_udp_request`], every address type is accepted:
+/// UDP ASSOCIATE must relay IPv4 and domain destinations directly too.
+pub fn parse_udp_datagram(datagram: &[u8]) -> Option<(Address, u16, &[u8])> {
+    if datagram.len() < 4 || datagram[0] != 0 || datagram[1] != 0 || datagram[2] != 0 {
+        return None;
+    }
+    match datagram[3] {
+        ATYP_IPV4 => {
+            if datagram.len() < 10 {
+                return None;
+            }
+            let ip = Ipv4Addr::new(datagram[4], datagram[5], datagram[6], datagram[7]);
+            let port = u16::from_be_bytes([datagram[8], datagram[9]]);
+            Some((Address::Ipv4(ip), port, &datagram[10..]))
+        }
+        ATYP_IPV6 => {
+            if datagram.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&datagram[4..20]);
+            let port = u16::from_be_bytes([datagram[20], datagram[21]]);
+            Some((Address::Ipv6(Ipv6Addr::from(octets)), port, &datagram[22..]))
+        }
+        ATYP_DOMAIN => {
+            if datagram.len() < 5 {
+                return None;
+            }
+            let len = datagram[4] as usize;
+            if datagram.len() < 5 + len + 2 {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&datagram[5..5 + len]).into_owned();
+            let port = u16::from_be_bytes([datagram[5 + len], datagram[6 + len]]);
+            Some((Address::Domain(name), port, &datagram[7 + len..]))
+        }
+        _ => None,
+    }
+}
+
+/// Encapsulate a reply datagram for the SOCKS client, with the real source
+/// address/port in the header and FRAG always 0. The address family picks the
+/// ATYP.
+pub fn build_udp_reply(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut out = match src {
+        SocketAddr::V4(a) => {
+            let mut o = Vec::with_capacity(10 + payload.len());
+            o.extend_from_slice(&[0, 0, 0, ATYP_IPV4]);
+            o.extend_from_slice(&a.ip().octets());
+            o.extend_from_slice(&a.port().to_be_bytes());
+            o
+        }
+        SocketAddr::V6(a) => {
+            let mut o = Vec::with_capacity(22 + payload.len());
+            o.extend_from_slice(&[0, 0, 0, ATYP_IPV6]);
+            o.extend_from_slice(&a.ip().octets());
+            o.extend_from_slice(&a.port().to_be_bytes());
+            o
+        }
+    };
+    out.extend_from_slice(payload);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -336,33 +447,47 @@ async fn handle_client(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Re
     };
 
     match parsed {
-        Request::Connect(address, port) if is_mesh_address(&address) => {
-            let Address::Ipv6(ip) = address else {
-                unreachable!("is_mesh_address only accepts IPv6");
-            };
-            connect_and_copy(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
-        }
-        Request::Connect(Address::Domain(name), port) => {
-            // Only names inside the configured zone are resolvable: they are
-            // looked up as AAAA records through dhtdns.
-            let resolved = match dns_relay::snapshot() {
-                Some(cfg) if dns_relay::in_zone(&name, &cfg.zone) => {
-                    dns_relay::resolve_aaaa(&cfg, &name).await
+        Request::Connect(address, port) => {
+            let relay = dns_relay::snapshot();
+            let route = route_for(&address, relay.as_ref().map(|c| c.zone.as_str()));
+            tracing::debug!("socks connect route: {:?}", route);
+            match route {
+                Route::Mesh => {
+                    let Address::Ipv6(ip) = address else {
+                        unreachable!("mesh route only accepts IPv6");
+                    };
+                    serve_mesh(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
                 }
-                _ => None,
-            };
-            match resolved {
-                Some(ip) => {
-                    connect_and_copy(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
+                Route::Direct => {
+                    let addr = match address {
+                        Address::Ipv4(ip) => SocketAddr::new(IpAddr::V4(ip), port),
+                        Address::Ipv6(ip) => SocketAddr::new(IpAddr::V6(ip), port),
+                        Address::Domain(_) => unreachable!("direct route only accepts IP literals"),
+                    };
+                    serve_direct(stream, addr).await?;
                 }
-                None => {
-                    tracing::debug!("socks connect: name {:?} not resolvable", name);
-                    stream.write_all(&reply(REP_HOST_UNREACHABLE)).await?;
+                Route::Dhtdns => {
+                    let Address::Domain(name) = address else {
+                        unreachable!("dhtdns route only accepts domains");
+                    };
+                    let cfg = relay.expect("dhtdns route requires a relay configuration");
+                    match dns_relay::resolve_aaaa(&cfg, &name).await {
+                        Some(ip) => {
+                            serve_mesh(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
+                        }
+                        None => {
+                            tracing::debug!("socks connect: in-zone name not resolvable");
+                            stream.write_all(&reply(REP_HOST_UNREACHABLE)).await?;
+                        }
+                    }
+                }
+                Route::System => {
+                    let Address::Domain(name) = address else {
+                        unreachable!("system route only accepts domains");
+                    };
+                    serve_domain(stream, netstack, name, port).await?;
                 }
             }
-        }
-        Request::Connect(_, _) => {
-            stream.write_all(&reply(REP_NOT_ALLOWED)).await?;
         }
         Request::UdpAssociate => {
             handle_udp_associate(stream, netstack).await?;
@@ -374,34 +499,222 @@ async fn handle_client(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Re
     Ok(())
 }
 
-/// Open a mesh TCP connection to `dst` and, on success, copy data both ways.
-/// Every failure is reported to the client as the matching SOCKS5 reply.
-async fn connect_and_copy(
+/// Open a mesh TCP connection to `dst`, bounded by [`CONNECT_TIMEOUT`].
+/// Returns the SOCKS5 reply code to use on failure.
+async fn connect_mesh(netstack: &Netstack, dst: SocketAddrV6) -> Result<TcpConn, u8> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, netstack.connect_tcp(dst)).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) => {
+            tracing::debug!("socks mesh connect refused: {}", e);
+            Err(REP_CONNECTION_REFUSED)
+        }
+        Err(_) => {
+            tracing::debug!("socks mesh connect timed out");
+            Err(REP_HOST_UNREACHABLE)
+        }
+    }
+}
+
+/// Map a direct-connect error to the matching SOCKS5 reply code.
+fn direct_reply_code(e: &io::Error) -> u8 {
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused => REP_CONNECTION_REFUSED,
+        io::ErrorKind::NetworkUnreachable => REP_NETWORK_UNREACHABLE,
+        _ => REP_HOST_UNREACHABLE,
+    }
+}
+
+/// Open a direct TCP connection to `addr`, bounded by [`CONNECT_TIMEOUT`].
+async fn connect_direct(addr: SocketAddr) -> Result<TcpStream, u8> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(direct_reply_code(&e)),
+        Err(_) => Err(REP_HOST_UNREACHABLE),
+    }
+}
+
+/// Relay one CONNECT through the mesh: connect to `dst`, report the outcome,
+/// then copy both ways.
+async fn serve_mesh(
     mut stream: TcpStream,
     netstack: Arc<Netstack>,
     dst: SocketAddrV6,
 ) -> io::Result<()> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, netstack.connect_tcp(dst)).await {
-        Ok(Ok(conn)) => {
+    match connect_mesh(&netstack, dst).await {
+        Ok(conn) => {
             stream.write_all(&reply(REP_SUCCEEDED)).await?;
-            copy_bidirectional(stream, conn).await;
+            copy_mesh(stream, conn).await;
         }
-        Ok(Err(e)) => {
-            tracing::debug!("socks connect refused: {}", e);
-            stream.write_all(&reply(REP_CONNECTION_REFUSED)).await?;
-        }
-        Err(_) => {
-            tracing::debug!("socks connect timed out");
-            stream.write_all(&reply(REP_HOST_UNREACHABLE)).await?;
-        }
+        Err(rep) => stream.write_all(&reply(rep)).await?,
     }
     Ok(())
 }
 
-/// Relay one UDP ASSOCIATE session: bind a local UDP socket on the SOCKS
-/// listener's IP and an ephemeral mesh socket (one per association), tell the
-/// client the bound endpoint, then relay both ways until the control TCP
-/// connection closes. Only datagrams from the client's TCP IP are accepted.
+/// Relay one CONNECT directly: connect to `addr`, report success with the
+/// local address of the outgoing socket as BND.ADDR/BND.PORT, then copy both
+/// ways with [`tokio::io::copy_bidirectional`].
+async fn serve_direct(mut stream: TcpStream, addr: SocketAddr) -> io::Result<()> {
+    match connect_direct(addr).await {
+        Ok(mut remote) => {
+            let reply_bytes = match remote.local_addr() {
+                Ok(bound) => reply_with(REP_SUCCEEDED, bound),
+                Err(_) => reply(REP_SUCCEEDED).to_vec(),
+            };
+            stream.write_all(&reply_bytes).await?;
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+        }
+        Err(rep) => stream.write_all(&reply(rep)).await?,
+    }
+    Ok(())
+}
+
+/// Resolve an out-of-zone name through the system resolver and try each
+/// address in order: a `200::/7` address goes through the mesh, every other
+/// one is dialled directly. The client only sees a failure once every address
+/// has been tried.
+async fn serve_domain(
+    mut stream: TcpStream,
+    netstack: Arc<Netstack>,
+    name: String,
+    port: u16,
+) -> io::Result<()> {
+    let addrs = match tokio::time::timeout(
+        DNS_TIMEOUT,
+        tokio::net::lookup_host((name.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+        Ok(Err(e)) => {
+            tracing::debug!("socks system resolve failed: {}", e);
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("socks system resolve timed out");
+            Vec::new()
+        }
+    };
+
+    let mut last = REP_HOST_UNREACHABLE;
+    for addr in addrs {
+        if let SocketAddr::V6(v6) = addr {
+            if is_mesh_prefix(v6.ip()) {
+                match connect_mesh(&netstack, v6).await {
+                    Ok(conn) => {
+                        stream.write_all(&reply(REP_SUCCEEDED)).await?;
+                        copy_mesh(stream, conn).await;
+                        return Ok(());
+                    }
+                    Err(rep) => {
+                        last = rep;
+                        continue;
+                    }
+                }
+            }
+        }
+        match connect_direct(addr).await {
+            Ok(mut remote) => {
+                let reply_bytes = match remote.local_addr() {
+                    Ok(bound) => reply_with(REP_SUCCEEDED, bound),
+                    Err(_) => reply(REP_SUCCEEDED).to_vec(),
+                };
+                stream.write_all(&reply_bytes).await?;
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+                return Ok(());
+            }
+            Err(rep) => last = rep,
+        }
+    }
+    stream.write_all(&reply(last)).await?;
+    Ok(())
+}
+
+/// Destination of one relayed UDP datagram.
+enum UdpRoute {
+    /// `200::/7`: sent through the netstack.
+    Mesh(SocketAddrV6),
+    /// Any other destination: sent through a direct UDP socket.
+    Direct(SocketAddr),
+}
+
+/// Decide where one UDP datagram goes. Domain names are resolved through the
+/// system resolver (dhtdns has its own dedicated gateway and never rides the
+/// SOCKS UDP association). A `200::/7` result goes to the mesh, everything
+/// else to a direct socket.
+async fn udp_route(dst: &Address, port: u16) -> Option<UdpRoute> {
+    match dst {
+        Address::Ipv4(ip) => Some(UdpRoute::Direct(SocketAddr::new(IpAddr::V4(*ip), port))),
+        Address::Ipv6(ip) if is_mesh_prefix(ip) => {
+            Some(UdpRoute::Mesh(SocketAddrV6::new(*ip, port, 0, 0)))
+        }
+        Address::Ipv6(ip) => Some(UdpRoute::Direct(SocketAddr::new(IpAddr::V6(*ip), port))),
+        Address::Domain(name) => {
+            let mut addrs = tokio::time::timeout(
+                DNS_TIMEOUT,
+                tokio::net::lookup_host((name.as_str(), port)),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let addr = addrs.next()?;
+            match addr {
+                SocketAddr::V6(v6) if is_mesh_prefix(v6.ip()) => Some(UdpRoute::Mesh(v6)),
+                _ => Some(UdpRoute::Direct(addr)),
+            }
+        }
+    }
+}
+
+/// Return the direct UDP socket for one address family, binding it on first
+/// use and starting the task that re-encapsulates its replies towards the
+/// client. The socket is remembered in `slot` for the association's lifetime.
+async fn ensure_direct(
+    slot: &Mutex<Option<Arc<UdpSocket>>>,
+    downlinks: &Mutex<Vec<JoinHandle<()>>>,
+    client_udp: &Arc<UdpSocket>,
+    client: &Arc<Mutex<Option<SocketAddr>>>,
+    v6: bool,
+) -> Option<Arc<UdpSocket>> {
+    if let Some(sock) = slot.lock().unwrap().clone() {
+        return Some(sock);
+    }
+    let bind: SocketAddr = if v6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let sock = Arc::new(UdpSocket::bind(bind).await.ok()?);
+    *slot.lock().unwrap() = Some(sock.clone());
+
+    let reader = sock.clone();
+    let client_udp = client_udp.clone();
+    let client = client.clone();
+    let handle = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match reader.recv_from(&mut buf).await {
+                Ok((n, src)) => {
+                    let Some(peer) = *client.lock().unwrap() else {
+                        continue;
+                    };
+                    let datagram = build_udp_reply(src, &buf[..n]);
+                    let _ = client_udp.send_to(&datagram, peer).await;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    downlinks.lock().unwrap().push(handle);
+    Some(sock)
+}
+
+/// Relay one UDP ASSOCIATE session. A client-facing UDP socket is bound on the
+/// SOCKS listener's IP; datagrams to `200::/7` destinations go through an
+/// ephemeral mesh socket, every other destination (IPv4, out-of-zone IPv6,
+/// domain names, DNS) through a direct UDP socket created on demand, one per
+/// address family per association. Replies are re-encapsulated with their real
+/// source. Only datagrams from the client's TCP IP are accepted, and the
+/// association ends when the control TCP connection closes.
 async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Result<()> {
     let local_ip = stream.local_addr()?.ip();
     let client_ip = stream.peer_addr()?.ip();
@@ -421,15 +734,24 @@ async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) ->
     };
 
     stream.write_all(&reply_with(REP_SUCCEEDED, bound)).await?;
+    tracing::debug!("socks udp associate on {}", bound);
 
     let (mesh_tx, mut mesh_rx) = mesh.split();
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
-    // Client -> mesh.
+    // Direct sockets, created on demand, one per address family.
+    let direct4: Arc<Mutex<Option<Arc<UdpSocket>>>> = Arc::new(Mutex::new(None));
+    let direct6: Arc<Mutex<Option<Arc<UdpSocket>>>> = Arc::new(Mutex::new(None));
+    let downlinks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Client -> destination.
     let udp_rx = udp.clone();
     let client_rx = client.clone();
+    let d4 = direct4.clone();
+    let d6 = direct6.clone();
+    let dl = downlinks.clone();
     let uplink = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; 65535];
         loop {
             let Ok((n, peer)) = udp_rx.recv_from(&mut buf).await else {
                 break;
@@ -437,16 +759,25 @@ async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) ->
             if peer.ip() != client_ip {
                 continue;
             }
-            let Some((dst, dport, payload)) = udpgw::parse_udp_request(&buf[..n]) else {
+            let Some((dst, dport, payload)) = parse_udp_datagram(&buf[..n]) else {
                 continue;
             };
-            if !is_valid_address(&dst.octets()) {
-                continue;
-            }
             *client_rx.lock().unwrap() = Some(peer);
-            let _ = mesh_tx
-                .send_to(payload, SocketAddrV6::new(dst, dport, 0, 0))
-                .await;
+            match udp_route(&dst, dport).await {
+                Some(UdpRoute::Mesh(dst6)) => {
+                    let _ = mesh_tx.send_to(payload, dst6).await;
+                }
+                Some(UdpRoute::Direct(addr)) => {
+                    let slot = if addr.is_ipv6() { d6.clone() } else { d4.clone() };
+                    let Some(sock) =
+                        ensure_direct(&slot, &dl, &udp_rx, &client_rx, addr.is_ipv6()).await
+                    else {
+                        continue;
+                    };
+                    let _ = sock.send_to(payload, addr).await;
+                }
+                None => {}
+            }
         }
     });
 
@@ -461,7 +792,7 @@ async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) ->
             let Some(peer) = *client_tx.lock().unwrap() else {
                 continue;
             };
-            let datagram = udpgw::build_udp_datagram(*src.ip(), src.port(), &data);
+            let datagram = build_udp_reply(SocketAddr::V6(src), &data);
             let _ = udp_tx.send_to(&datagram, peer).await;
         }
     });
@@ -474,13 +805,16 @@ async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) ->
 
     uplink.abort();
     downlink.abort();
+    for handle in downlinks.lock().unwrap().drain(..) {
+        handle.abort();
+    }
     Ok(())
 }
 
 /// Copy data both ways until either side closes. The two halves of the mesh
 /// connection and of the client stream are independent, so the copies run
 /// concurrently.
-async fn copy_bidirectional(stream: TcpStream, conn: TcpConn) {
+async fn copy_mesh(stream: TcpStream, conn: TcpConn) {
     let (mut mesh_read, mut mesh_write) = conn.split();
     let (mut client_read, mut client_write) = stream.into_split();
 
@@ -667,5 +1001,73 @@ mod tests {
         assert_eq!(r.len(), 22);
         assert_eq!(&r[..4], &[VERSION, REP_SUCCEEDED, 0, ATYP_IPV6]);
         assert_eq!(&r[20..22], &5353u16.to_be_bytes());
+    }
+
+    #[test]
+    fn route_decision() {
+        // IPv4 literals are always direct.
+        let ipv4 = Address::Ipv4(Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!(route_for(&ipv4, Some("y")), Route::Direct);
+
+        // Global IPv6 is direct, even with a zone configured.
+        let global6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert!(!is_mesh_prefix(&global6));
+        assert_eq!(route_for(&Address::Ipv6(global6), Some("y")), Route::Direct);
+
+        // Both ends of 200::/7 are mesh.
+        let mesh_low: Ipv6Addr = "200::1".parse().unwrap();
+        let mesh_high: Ipv6Addr = "3ff::1".parse().unwrap();
+        assert!(is_mesh_prefix(&mesh_low));
+        assert!(is_mesh_prefix(&mesh_high));
+        assert_eq!(route_for(&Address::Ipv6(mesh_low), Some("y")), Route::Mesh);
+        assert_eq!(route_for(&Address::Ipv6(mesh_high), Some("y")), Route::Mesh);
+
+        // In-zone names go to dhtdns, out-of-zone ones to the system resolver.
+        let in_zone = Address::Domain("host.y".to_string());
+        assert_eq!(route_for(&in_zone, Some("y")), Route::Dhtdns);
+        // No relay configuration: no zone, hence the system resolver.
+        assert_eq!(route_for(&in_zone, None), Route::System);
+
+        let out_zone = Address::Domain("example.com".to_string());
+        assert_eq!(route_for(&out_zone, Some("y")), Route::System);
+    }
+
+    #[test]
+    fn udp_datagram_parses_every_atyp() {
+        let mut dg = vec![0, 0, 0, ATYP_IPV4, 127, 0, 0, 1, 0x00, 0x35];
+        dg.extend_from_slice(b"dns");
+        let (addr, port, payload) = parse_udp_datagram(&dg).unwrap();
+        assert_eq!(addr, Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(port, 53);
+        assert_eq!(payload, b"dns");
+
+        let mut dg = vec![0, 0, 0, ATYP_DOMAIN, 11];
+        dg.extend_from_slice(b"example.com");
+        dg.extend_from_slice(&443u16.to_be_bytes());
+        dg.extend_from_slice(b"x");
+        let (addr, port, payload) = parse_udp_datagram(&dg).unwrap();
+        assert_eq!(addr, Address::Domain("example.com".to_string()));
+        assert_eq!(port, 443);
+        assert_eq!(payload, b"x");
+
+        // Non-zero FRAG and truncated frames are rejected.
+        assert_eq!(parse_udp_datagram(&[0, 0, 1, ATYP_IPV6]), None);
+        assert_eq!(parse_udp_datagram(&[0, 0, 0, ATYP_IPV4, 1, 2, 3]), None);
+    }
+
+    #[test]
+    fn udp_reply_carries_real_source() {
+        let src: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let dg = build_udp_reply(src, b"abc");
+        assert_eq!(&dg[..4], &[0, 0, 0, ATYP_IPV4]);
+        assert_eq!(&dg[4..8], &[127, 0, 0, 1]);
+        assert_eq!(&dg[8..10], &53u16.to_be_bytes());
+        assert_eq!(&dg[10..], b"abc");
+
+        let src6: SocketAddr = "[2001:db8::1]:5353".parse().unwrap();
+        let dg = build_udp_reply(src6, b"z");
+        assert_eq!(dg[3], ATYP_IPV6);
+        assert_eq!(&dg[20..22], &5353u16.to_be_bytes());
+        assert_eq!(&dg[22..], b"z");
     }
 }

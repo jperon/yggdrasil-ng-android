@@ -1604,6 +1604,215 @@ mod tests {
         assert!(outcome.is_ok(), "associate e2e test timed out after 90s");
     }
 
+    // -----------------------------------------------------------------------
+    // direct Internet gateway (no VPN on the process' own sockets)
+    // -----------------------------------------------------------------------
+
+    /// Accept connections on `listener` and echo every byte back, one task per
+    /// connection, until the listener dies.
+    async fn echo_accept_loop(listener: tokio::net::TcpListener) {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 16 * 1024];
+                loop {
+                    match conn.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if conn.write_all(&buffer[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    }
+
+    /// SOCKS5 CONNECT with the raw `request` (header + address + port), then
+    /// echo `total` bytes and require an exact round-trip.
+    async fn socks_connect_echo_roundtrip(socks: SocketAddr, request: Vec<u8>, total: usize) {
+        let mut client = TcpStream::connect(socks).await.expect("socks connect");
+        client.write_all(&[5, 1, 0]).await.expect("greeting");
+        let mut selection = [0u8; 2];
+        client.read_exact(&mut selection).await.expect("method reply");
+        assert_eq!(selection, [5, 0]);
+        client.write_all(&request).await.expect("connect request");
+
+        let mut head = [0u8; 4];
+        client.read_exact(&mut head).await.expect("connect reply head");
+        assert_eq!(head[0], 5);
+        assert_eq!(head[1], 0, "CONNECT must succeed, got {:#x}", head[1]);
+        let body_len = match head[3] {
+            1 => 6,
+            4 => 18,
+            other => panic!("unexpected ATYP {:#x}", other),
+        };
+        let mut body = vec![0u8; body_len];
+        client.read_exact(&mut body).await.expect("connect reply body");
+
+        let data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(31) + 7) as u8).collect();
+        let (mut reader, mut writer) = client.into_split();
+        let outgoing = data.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&outgoing).await.expect("client write");
+            writer.shutdown().await.expect("client shutdown");
+        });
+        let mut received = vec![0u8; total];
+        reader.read_exact(&mut received).await.expect("client read");
+        writer_task.await.expect("writer task");
+        assert_eq!(received, data, "echoed bytes must match exactly");
+    }
+
+    /// CONNECT to a local IPv4 echo server and to the same server through the
+    /// system resolver (`localhost`), both direct, with a 10 KiB round-trip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_connect_direct_ipv4_and_name() {
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            // Local TCP echo server bound on both loopback families, so the
+            // `localhost` name reaches a listening socket whichever address the
+            // resolver yields first.
+            let echo4 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("echo bind v4");
+            let port = echo4.local_addr().expect("echo addr").port();
+            let echo6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+            tokio::spawn(echo_accept_loop(echo4));
+            if let Some(echo6) = echo6 {
+                tokio::spawn(echo_accept_loop(echo6));
+            }
+
+            let (core, _rwc, netstack) = start_test_node(Vec::new(), Vec::new()).await;
+            let socks = SocksServer::start("127.0.0.1:0".parse().unwrap(), netstack.clone())
+                .await
+                .expect("socks start");
+
+            // CONNECT by IPv4 literal: direct.
+            let mut request = vec![5, 1, 0, 1];
+            request.extend_from_slice(&[127, 0, 0, 1]);
+            request.extend_from_slice(&port.to_be_bytes());
+            socks_connect_echo_roundtrip(socks.local_addr(), request, 10 * 1024).await;
+
+            // CONNECT by out-of-zone name: system resolution then direct.
+            let name = b"localhost";
+            let mut request = vec![5, 1, 0, 3, name.len() as u8];
+            request.extend_from_slice(name);
+            request.extend_from_slice(&port.to_be_bytes());
+            socks_connect_echo_roundtrip(socks.local_addr(), request, 10 * 1024).await;
+
+            socks.shutdown();
+            netstack.shutdown();
+            let _ = core.close().await;
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "direct CONNECT e2e test timed out after 30s");
+    }
+
+    /// UDP ASSOCIATE to a local IPv4 UDP echo server: the reply must carry the
+    /// real source address/port in its header and the same payload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_udp_associate_direct_roundtrip() {
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            let echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("udp echo bind");
+            let echo_addr = echo.local_addr().expect("udp echo addr");
+            let echo_ip = match echo_addr.ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => panic!("echo must be IPv4"),
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+                    let _ = echo.send_to(&buf[..n], peer).await;
+                }
+            });
+
+            let (core, _rwc, netstack) = start_test_node(Vec::new(), Vec::new()).await;
+            let socks = SocksServer::start("127.0.0.1:0".parse().unwrap(), netstack.clone())
+                .await
+                .expect("socks start");
+
+            // Negotiate, then UDP ASSOCIATE with an unspecified IPv6 address.
+            let mut client = TcpStream::connect(socks.local_addr())
+                .await
+                .expect("socks connect");
+            client.write_all(&[5, 1, 0]).await.expect("greeting");
+            let mut selection = [0u8; 2];
+            client.read_exact(&mut selection).await.expect("method reply");
+            assert_eq!(selection, [5, 0]);
+            let mut request = vec![5, 3, 0, 4];
+            request.extend_from_slice(&[0u8; 16]);
+            request.extend_from_slice(&[0, 0]);
+            client.write_all(&request).await.expect("associate request");
+
+            let mut head = [0u8; 4];
+            client.read_exact(&mut head).await.expect("associate reply head");
+            assert_eq!(head[1], 0, "UDP ASSOCIATE must succeed");
+            let rest_len = match head[3] {
+                1 => 6,
+                4 => 18,
+                other => panic!("unexpected ATYP {:#x}", other),
+            };
+            let mut rest = vec![0u8; rest_len];
+            client.read_exact(&mut rest).await.expect("associate reply body");
+            let bnd = match head[3] {
+                1 => SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3])),
+                    u16::from_be_bytes([rest[4], rest[5]]),
+                ),
+                4 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&rest[..16]);
+                    SocketAddr::new(
+                        IpAddr::V6(Ipv6Addr::from(octets)),
+                        u16::from_be_bytes([rest[16], rest[17]]),
+                    )
+                }
+                _ => unreachable!(),
+            };
+
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("client udp bind");
+            let payload = b"direct-udp";
+            let mut datagram = vec![0, 0, 0, 1];
+            datagram.extend_from_slice(&echo_ip.octets());
+            datagram.extend_from_slice(&echo_addr.port().to_be_bytes());
+            datagram.extend_from_slice(payload);
+            udp.send_to(&datagram, bnd).await.expect("udp send");
+
+            let mut buf = [0u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+                .await
+                .expect("direct udp reply timeout")
+                .expect("direct udp reply");
+            assert_eq!(&buf[..4], &[0, 0, 0, 1], "reply must carry an IPv4 source");
+            assert_eq!(&buf[4..8], &echo_ip.octets());
+            assert_eq!(
+                u16::from_be_bytes([buf[8], buf[9]]),
+                echo_addr.port(),
+                "reply must carry the echo port"
+            );
+            assert_eq!(&buf[10..n], payload, "payload must round-trip");
+
+            drop(client);
+            socks.shutdown();
+            netstack.shutdown();
+            let _ = core.close().await;
+        })
+        .await;
+
+        assert!(
+            outcome.is_ok(),
+            "direct UDP ASSOCIATE e2e test timed out after 30s"
+        );
+    }
+
     /// Minimal uncompressed DNS query (IN class) for `name`.
     fn dns_query(name: &str, qtype: u16) -> Vec<u8> {
         let mut out = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
