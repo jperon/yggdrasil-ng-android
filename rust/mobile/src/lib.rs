@@ -8,6 +8,9 @@
 //! here, hence no `tun` feature: this mirrors what `contrib/mobile/mobile.go`
 //! does with `iprwc.Write` / `iprwc.Read`.
 
+mod dns_relay;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 
@@ -48,6 +51,9 @@ struct Node {
     rwc: Arc<ReadWriteCloser>,
     /// Native reader task -> Java: packets coming out of the mesh.
     rx_to_java: mpsc::Receiver<Vec<u8>>,
+    /// Clone of the reader's sender, used by the DNS relay to inject replies
+    /// straight to `recvBuffer` (bypassing the mesh).
+    java_tx: mpsc::Sender<Vec<u8>>,
     /// Java -> native writer task: packets heading into the mesh.
     writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     /// Background tasks spawned for this node (reader, writer, key seed).
@@ -158,7 +164,9 @@ async fn build_node(toml: String) -> Result<Node, String> {
     let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
     // Reader: mesh -> Java. Breaks on core shutdown, dropping the sender so
-    // recvBuffer reports Disconnected (-> 0).
+    // recvBuffer reports Disconnected (-> 0). `java_tx` is kept as a separate
+    // clone for the DNS relay to inject replies.
+    let java_tx = tx_to_java.clone();
     let reader_rwc = rwc.clone();
     tasks.push(tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
@@ -193,6 +201,7 @@ async fn build_node(toml: String) -> Result<Node, String> {
         core,
         rwc,
         rx_to_java,
+        java_tx,
         writer_tx: Some(writer_tx),
         tasks,
         port: 0,
@@ -204,6 +213,7 @@ async fn build_node(toml: String) -> Result<Node, String> {
 fn stop_current() {
     let node = NODE.lock().unwrap().take();
     RUNNING.store(false, Ordering::SeqCst);
+    dns_relay::clear();
     if let Some(mut node) = node {
         stop_node(&mut node);
     }
@@ -303,6 +313,20 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_sendB
         return JNI_FALSE;
     }
     let pkt: Vec<u8> = tmp.into_iter().map(|b| b as u8).collect();
+
+    // Intercept UDP/53 packets addressed to the virtual resolver. Such a
+    // packet must NOT go into the mesh: it is handled asynchronously and
+    // resumes its life through `recvBuffer` once the answer is ready.
+    if let Some(cfg) = dns_relay::snapshot() {
+        if dns_relay::parse_udp6_to(&pkt, cfg.addr, 53).is_some() {
+            let inject = NODE.lock().unwrap().as_ref().map(|n| n.java_tx.clone());
+            if let Some(inject) = inject {
+                runtime().spawn(dns_relay::relay(cfg, pkt, inject));
+            }
+            return JNI_TRUE;
+        }
+    }
+
     let guard = NODE.lock().unwrap();
     match guard.as_ref().and_then(|n| n.writer_tx.as_ref()) {
         Some(tx) => {
@@ -426,6 +450,76 @@ fn node_subnet() -> String {
         .as_ref()
         .map(|n| n.core.subnet().to_string())
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// DNS relay configuration
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getDnsRelayAddress(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let addr = dns_relay::relay_address(&node_subnet())
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    env.new_string(addr).unwrap().into_raw()
+}
+
+/// Install the relay configuration. `upstreams` is a comma-separated list of
+/// IPv4/IPv6 addresses; invalid entries are ignored. Returns false when no
+/// node is running or the relay address cannot be derived.
+fn set_dns_relay(zone: String, dhtdns_port: i32, upstreams: String) -> bool {
+    let Some(addr) = dns_relay::relay_address(&node_subnet()) else {
+        return false;
+    };
+    if !(1..=65535).contains(&dhtdns_port) {
+        return false;
+    }
+    let dhtdns = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dhtdns_port as u16);
+    let upstreams: Vec<IpAddr> = upstreams
+        .split(',')
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .collect();
+    *dns_relay::RELAY.lock().unwrap() = Some(dns_relay::RelayConfig {
+        addr,
+        zone,
+        dhtdns,
+        upstreams,
+    });
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_setDnsRelay(
+    mut env: JNIEnv,
+    _class: JClass,
+    zone: JString,
+    dhtdns_port: jint,
+    upstreams: JString,
+) -> jboolean {
+    let zone: String = match env.get_string(&zone) {
+        Ok(s) => s.into(),
+        Err(_) => return JNI_FALSE,
+    };
+    let upstreams: String = match env.get_string(&upstreams) {
+        Ok(s) => s.into(),
+        Err(_) => return JNI_FALSE,
+    };
+    if set_dns_relay(zone, dhtdns_port, upstreams) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_clearDnsRelay(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    dns_relay::clear();
 }
 
 // ---------------------------------------------------------------------------

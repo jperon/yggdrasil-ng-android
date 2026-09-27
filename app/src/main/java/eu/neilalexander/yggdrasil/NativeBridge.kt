@@ -16,6 +16,9 @@ object NativeBridge {
     external fun getPeersJSON(): String
     external fun getAddress(): String
     external fun getSubnet(): String
+    external fun getDnsRelayAddress(): String
+    external fun setDnsRelay(zone: String, dhtdnsPort: Int, upstreams: String): Boolean
+    external fun clearDnsRelay()
     external fun generateConfig(): String
     external fun getVersion(): String
 }
