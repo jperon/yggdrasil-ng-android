@@ -17,7 +17,8 @@
         android:roundIcon="@drawable/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Yggdrasil"
-        android:largeHeap="true">
+        android:largeHeap="true"
+        android:extractNativeLibs="true">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -28,6 +29,7 @@
         <activity android:name=".SettingsActivity" android:parentActivityName=".MainActivity" android:exported="false" />
         <activity android:name=".PeersActivity" android:parentActivityName=".MainActivity" android:exported="false" />
         <activity android:name=".DnsActivity" android:exported="false" />
+        <activity android:name=".DhtdnsActivity" android:parentActivityName=".SettingsActivity" android:exported="false" />
         <activity android:name=".TileServiceActivity" android:theme="@android:style/Theme.NoDisplay"
             android:allowTaskReparenting="true"
             android:alwaysRetainTaskState="false"

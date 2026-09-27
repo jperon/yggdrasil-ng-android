@@ -128,6 +128,10 @@ class SettingsActivity : AppCompatActivity() {
             enableSocksProxy.toggle()
         }
 
+        findViewById<View>(R.id.dhtdnsRow).setOnClickListener {
+            startActivity(Intent(this, DhtdnsActivity::class.java))
+        }
+
         socksPortEntry.doOnTextChanged { text, _, _, _ ->
             val value = text.toString()
             val port = value.toIntOrNull()
