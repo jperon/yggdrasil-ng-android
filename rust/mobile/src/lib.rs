@@ -10,7 +10,7 @@
 
 mod dns_relay;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 
@@ -477,7 +477,7 @@ fn set_dns_relay(zone: String, dhtdns_port: i32, upstreams: String) -> bool {
     if !(1..=65535).contains(&dhtdns_port) {
         return false;
     }
-    let dhtdns = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dhtdns_port as u16);
+    let dhtdns = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dhtdns_port as u16);
     let upstreams: Vec<IpAddr> = upstreams
         .split(',')
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())

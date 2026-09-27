@@ -108,7 +108,7 @@ object DhtdnsManager {
             "peers = [ $peerList ]\n" +
             "\n" +
             "[dns]\n" +
-            "listen = \"127.0.0.1\"\n" +
+            "listen = \"::1\"\n" +
             "port = $DHTDNS_DNS_PORT\n" +
             "zone = \"${zone(context)}\"\n" +
             "ttl = 300\n" +
