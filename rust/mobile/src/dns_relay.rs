@@ -14,8 +14,10 @@
 //! relay configuration state.
 
 use std::net::{Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::net::UdpSocket;
 
 /// Runtime configuration of the relay, installed from JNI.
 ///
@@ -285,6 +287,80 @@ pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Send
         let out = build_udp6(addr, 53, src, sport, &payload);
         let _ = inject.send(out);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Local DNS listener (SOCKS mode)
+// ---------------------------------------------------------------------------
+
+/// A running SOCKS-mode DNS listener: a UDP socket answered by `resolve`.
+///
+/// In this mode the app does not run its own VPN, so RethinkDNS points its
+/// "proxy DNS" at this socket; the listener needs no `RelayConfig.addr`.
+pub struct DnsListener {
+    local_addr: SocketAddr,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DnsListener {
+    /// Address actually bound (useful when port 0 was requested).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Stop accepting queries and abort the receive loop.
+    pub fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        self.task.abort();
+    }
+}
+
+/// Bind a UDP socket on `listen` and answer each query with [`resolve`], in a
+/// detached task so a slow upstream never stalls the receive loop.
+pub async fn start_dns_listener(
+    listen: SocketAddr,
+    cfg: RelayConfig,
+) -> Result<DnsListener, String> {
+    let sock = Arc::new(
+        UdpSocket::bind(listen)
+            .await
+            .map_err(|e| format!("dns listener bind {}: {}", listen, e))?,
+    );
+    let local_addr = sock
+        .local_addr()
+        .map_err(|e| format!("dns listener local_addr: {}", e))?;
+
+    let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                received = sock.recv_from(&mut buf) => {
+                    match received {
+                        Ok((n, peer)) => {
+                            let cfg = cfg.clone();
+                            let query = buf[..n].to_vec();
+                            let sock = sock.clone();
+                            tokio::spawn(async move {
+                                if let Some(answer) = resolve(&cfg, &query).await {
+                                    let _ = sock.send_to(&answer, peer).await;
+                                }
+                            });
+                        }
+                        Err(e) => tracing::warn!("dns listener recv: {}", e),
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(DnsListener {
+        local_addr,
+        stop,
+        task,
+    })
 }
 
 #[cfg(test)]

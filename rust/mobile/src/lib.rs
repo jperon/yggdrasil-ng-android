@@ -74,6 +74,8 @@ struct Node {
     netstack_slot: Arc<Mutex<Option<Arc<Netstack>>>>,
     /// Running SOCKS5 server, if any.
     socks: Option<SocksServer>,
+    /// SOCKS-mode local DNS listener, if any.
+    dns_listener: Option<dns_relay::DnsListener>,
     /// Local TCP port of the SOCKS5 listener (0 when stopped).
     port: u16,
 }
@@ -355,6 +357,7 @@ async fn build_node(toml: String) -> Result<Node, String> {
         tasks,
         netstack_slot,
         socks: None,
+        dns_listener: None,
         port: 0,
     })
 }
@@ -375,6 +378,9 @@ fn stop_node(node: &mut Node) {
     // the reader cannot inject into a stack being torn down.
     if let Some(server) = node.socks.take() {
         server.shutdown();
+    }
+    if let Some(listener) = node.dns_listener.take() {
+        listener.shutdown();
     }
     if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
         netstack.shutdown();
@@ -684,6 +690,29 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getDn
     })
 }
 
+/// Parse the comma-separated upstream list used by `setDnsRelay` and
+/// `startDnsListener`: IPv4/IPv6 addresses on UDP port 53, invalid entries
+/// ignored.
+fn parse_upstreams(upstreams: &str) -> Vec<SocketAddr> {
+    upstreams
+        .split(',')
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, 53))
+        .collect()
+}
+
+/// Local dhtdns endpoint on `[::1]`, or `None` for a port outside 1..=65535.
+fn dhtdns_addr(dhtdns_port: i32) -> Option<SocketAddr> {
+    if (1..=65535).contains(&dhtdns_port) {
+        Some(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            dhtdns_port as u16,
+        ))
+    } else {
+        None
+    }
+}
+
 /// Install the relay configuration. `upstreams` is a comma-separated list of
 /// IPv4/IPv6 addresses; invalid entries are ignored. Returns false when no
 /// node is running or the relay address cannot be derived.
@@ -691,20 +720,14 @@ fn set_dns_relay(zone: String, dhtdns_port: i32, upstreams: String) -> bool {
     let Some(addr) = dns_relay::relay_address(&node_subnet()) else {
         return false;
     };
-    if !(1..=65535).contains(&dhtdns_port) {
+    let Some(dhtdns) = dhtdns_addr(dhtdns_port) else {
         return false;
-    }
-    let dhtdns = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dhtdns_port as u16);
-    let upstreams: Vec<SocketAddr> = upstreams
-        .split(',')
-        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .map(|ip| SocketAddr::new(ip, 53))
-        .collect();
+    };
     *dns_relay::RELAY.lock().unwrap() = Some(dns_relay::RelayConfig {
         addr: Some(addr),
         zone,
         dhtdns,
-        upstreams,
+        upstreams: parse_upstreams(&upstreams),
     });
     true
 }
@@ -740,6 +763,108 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_clear
     _class: JClass,
 ) {
     dns_relay::clear();
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS-mode local DNS listener
+// ---------------------------------------------------------------------------
+
+/// Start the local UDP DNS listener (RethinkDNS "proxy DNS" in SOCKS mode) on
+/// `listen`. The zone/dhtdns/upstream configuration is installed globally too,
+/// so CONNECT by name can resolve in-zone names without the VPN relay.
+/// Returns false when no node is running or the arguments are invalid.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_startDnsListener(
+    mut env: JNIEnv,
+    _class: JClass,
+    listen: JString,
+    zone: JString,
+    dhtdns_port: jint,
+    upstreams: JString,
+) -> jboolean {
+    jni_guard("startDnsListener", JNI_FALSE, || {
+        let listen_str: String = match env.get_string(&listen) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                tracing::error!("startDnsListener: cannot read listen string: {:?}", e);
+                return JNI_FALSE;
+            }
+        };
+        let addr: SocketAddr = match listen_str.parse() {
+            Ok(addr) => addr,
+            Err(e) => {
+                tracing::error!("startDnsListener: invalid listen address {:?}: {}", listen_str, e);
+                return JNI_FALSE;
+            }
+        };
+        let zone: String = match env.get_string(&zone) {
+            Ok(s) => s.into(),
+            Err(_) => return JNI_FALSE,
+        };
+        let upstreams: String = match env.get_string(&upstreams) {
+            Ok(s) => s.into(),
+            Err(_) => return JNI_FALSE,
+        };
+        let Some(dhtdns) = dhtdns_addr(dhtdns_port) else {
+            return JNI_FALSE;
+        };
+
+        // Keep the VPN virtual resolver address if one is already installed;
+        // in SOCKS mode there is none and `resolve` ignores it anyway.
+        let existing_addr = dns_relay::snapshot().and_then(|c| c.addr);
+        let cfg = dns_relay::RelayConfig {
+            addr: existing_addr,
+            zone,
+            dhtdns,
+            upstreams: parse_upstreams(&upstreams),
+        };
+
+        // Build the listener without holding `NODE` (rule: no `block_on` under
+        // the lock).
+        let listener = match runtime()
+            .block_on(dns_relay::start_dns_listener(addr, cfg.clone()))
+        {
+            Ok(listener) => listener,
+            Err(e) => {
+                tracing::error!("startDnsListener: {}", e);
+                return JNI_FALSE;
+            }
+        };
+
+        // Publish the resolver configuration (used by CONNECT by name), then
+        // store the listener under the node lock.
+        *dns_relay::RELAY.lock().unwrap() = Some(cfg);
+        let mut guard = NODE.lock().unwrap();
+        match guard.as_mut() {
+            Some(node) => {
+                if let Some(old) = node.dns_listener.replace(listener) {
+                    old.shutdown();
+                }
+                tracing::info!("DNS listener on {}", listen_str);
+                JNI_TRUE
+            }
+            None => {
+                listener.shutdown();
+                JNI_FALSE
+            }
+        }
+    })
+}
+
+/// Stop the SOCKS-mode local DNS listener, if any.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopDnsListener(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    jni_guard("stopDnsListener", (), || {
+        let mut guard = NODE.lock().unwrap();
+        if let Some(node) = guard.as_mut() {
+            if let Some(listener) = node.dns_listener.take() {
+                listener.shutdown();
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,5 +1268,79 @@ mod tests {
         .await;
 
         assert!(outcome.is_ok(), "e2e test timed out after 60s");
+    }
+
+    /// Minimal uncompressed DNS query (IN class) for `name`.
+    fn dns_query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut out = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out
+    }
+
+    /// Fake UDP resolver that answers every query with fixed `answer`.
+    async fn fake_resolver(answer: Vec<u8>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let sock = tokio::net::UdpSocket::bind("[::1]:0").await.expect("fake bind");
+        let addr = sock.local_addr().expect("fake addr");
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((_n, peer)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&answer, peer).await;
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_listener_zone_and_upstream() {
+        // dhtdns answers in-zone names...
+        let in_zone = vec![0xAA, 0xBB, 0xCC];
+        let (dhtdns, dhtdns_task) = fake_resolver(in_zone.clone()).await;
+        // ...and a separate upstream answers out-of-zone names.
+        let out_zone = vec![0x11, 0x22, 0x33];
+        let (upstream, upstream_task) = fake_resolver(out_zone.clone()).await;
+
+        let cfg = crate::dns_relay::RelayConfig {
+            addr: None,
+            zone: "y".to_string(),
+            dhtdns,
+            upstreams: vec![upstream],
+        };
+        let listener = crate::dns_relay::start_dns_listener("[::1]:0".parse().unwrap(), cfg)
+            .await
+            .expect("listener start");
+        let client = tokio::net::UdpSocket::bind("[::1]:0").await.expect("client bind");
+        let mut buf = [0u8; 4096];
+
+        let query = dns_query("x.y", 1);
+        client
+            .send_to(&query, listener.local_addr())
+            .await
+            .expect("send in-zone");
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("in-zone timeout")
+            .expect("in-zone recv");
+        assert_eq!(&buf[..n], &in_zone[..], "in-zone answer must come from dhtdns");
+
+        let query = dns_query("example.com", 1);
+        client
+            .send_to(&query, listener.local_addr())
+            .await
+            .expect("send out-of-zone");
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("out-of-zone timeout")
+            .expect("out-of-zone recv");
+        assert_eq!(&buf[..n], &out_zone[..], "out-of-zone answer must come from upstream");
+
+        listener.shutdown();
+        dhtdns_task.abort();
+        upstream_task.abort();
     }
 }
