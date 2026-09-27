@@ -632,4 +632,162 @@ mod tests {
         assert_eq!(cfg.if_name, "none");
         assert_eq!(cfg.admin_listen, "none");
     }
+
+    // -----------------------------------------------------------------------
+    // end-to-end: two real nodes, two netstacks, real SOCKS5 client
+    // -----------------------------------------------------------------------
+
+    use crate::netstack::Netstack;
+    use crate::socks::SocksServer;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// Build a node (core + RWC + netstack) with multicast off and no TUN,
+    /// and pump the mesh packets into the netstack.
+    async fn start_test_node(
+        listen: Vec<String>,
+        peers: Vec<String>,
+    ) -> (Arc<Core>, Arc<ReadWriteCloser>, Arc<Netstack>) {
+        let mut config = Config::generate();
+        config.listen = listen;
+        config.peers = peers;
+        config.admin_listen = "none".to_string();
+        config.if_name = "none".to_string();
+        config.multicast_interfaces = Vec::new();
+
+        let signing_key = config.signing_key().expect("fresh config has a key");
+        let core = Core::new(signing_key, config);
+        core.init_links().await;
+        core.start().await;
+
+        let rwc = ReadWriteCloser::new(core.clone(), core.mtu(), None);
+        core.set_path_notify(rwc.clone());
+
+        let ip = Ipv6Addr::from(core.address().0);
+        let netstack = Netstack::new(rwc.clone(), ip, core.mtu() as usize);
+
+        let reader_netstack = netstack.clone();
+        let reader_rwc = rwc.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 65535];
+            loop {
+                match reader_rwc.read(&mut buffer).await {
+                    Ok(packet) => reader_netstack.inject(packet),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (core, rwc, netstack)
+    }
+
+    fn free_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind("[::1]:0").expect("bind probe");
+        listener.local_addr().expect("probe addr").port()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_connect_roundtrip_through_mesh() {
+        let outcome = tokio::time::timeout(Duration::from_secs(60), async {
+            let listen_port = free_tcp_port();
+            let (core_a, _rwc_a, netstack_a) =
+                start_test_node(vec![format!("tcp://[::1]:{}", listen_port)], Vec::new()).await;
+            let (core_b, _rwc_b, netstack_b) =
+                start_test_node(Vec::new(), vec![format!("tcp://[::1]:{}", listen_port)]).await;
+
+            // Wait for the ironwood session to come up so the key store is
+            // populated before the first mesh packet is written.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if core_b.get_peers().await.iter().any(|p| p.up) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "peering never came up"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            // Echo server on B's stack.
+            let echo_port = 7777u16;
+            let mut listener = netstack_b.listen_tcp(echo_port).await.expect("listen");
+            tokio::spawn(async move {
+                if let Some(mut conn) = listener.accept().await {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    loop {
+                        match conn.read(&mut buffer).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if conn.write(&buffer[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+
+            // SOCKS5 server on A.
+            let socks = SocksServer::start("127.0.0.1:0".parse().unwrap(), netstack_a.clone())
+                .await
+                .expect("socks start");
+            let socks_addr = socks.local_addr();
+
+            // SOCKS5 client: negotiate no-auth and CONNECT to B's mesh address.
+            let mut client = TcpStream::connect(socks_addr).await.expect("socks connect");
+            client.write_all(&[5, 1, 0]).await.expect("greeting");
+            let mut selection = [0u8; 2];
+            client
+                .read_exact(&mut selection)
+                .await
+                .expect("method reply");
+            assert_eq!(selection, [5, 0], "server should pick no-auth");
+
+            let b_address = Ipv6Addr::from(core_b.address().0);
+            let mut request = vec![5, 1, 0, 4];
+            request.extend_from_slice(&b_address.octets());
+            request.extend_from_slice(&echo_port.to_be_bytes());
+            client.write_all(&request).await.expect("request");
+            let mut response = [0u8; 22];
+            client
+                .read_exact(&mut response)
+                .await
+                .expect("connect reply");
+            assert_eq!(
+                response[1], 0,
+                "CONNECT must succeed, got {:#x}",
+                response[1]
+            );
+
+            // 100 KiB in, exactly the same 100 KiB back. Write and read
+            // concurrently so the two 64 KiB socket buffers cannot deadlock.
+            const TOTAL: usize = 100 * 1024;
+            let data: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(31) + 7) as u8).collect();
+            let (mut client_read, mut client_write) = client.into_split();
+            let outgoing = data.clone();
+            let writer = tokio::spawn(async move {
+                client_write.write_all(&outgoing).await.expect("client write");
+                client_write.shutdown().await.expect("client shutdown");
+            });
+            let mut received = vec![0u8; TOTAL];
+            client_read
+                .read_exact(&mut received)
+                .await
+                .expect("client read");
+            writer.await.expect("writer task");
+            assert_eq!(received, data, "echoed bytes must match exactly");
+
+            socks.shutdown();
+            netstack_a.shutdown();
+            netstack_b.shutdown();
+            let _ = core_a.close().await;
+            let _ = core_b.close().await;
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "e2e test timed out after 60s");
+    }
 }

@@ -41,6 +41,10 @@ const UDP_PACKET_COUNT: usize = 64;
 const UDP_PACKET_SIZE: usize = 2048;
 /// Longest wait before the poll task wakes up to service TCP timers.
 const POLL_MAX_MS: u64 = 50;
+/// The mesh reader hands the stack a packet that must fit, with its one-byte
+/// session type prefix, in a 65535-byte buffer. Capping the interface MTU at
+/// 65534 guarantees every packet the stack emits can be read back by the peer.
+const MAX_IP_PACKET: usize = 65534;
 
 /// The interface address is the node address inside `200::/7`; treating the
 /// whole prefix as on-link avoids any gateway/route setup on `Medium::Ip`.
@@ -323,6 +327,7 @@ impl Netstack {
     /// the mesh MTU (`core.mtu()`). Packets emitted by the stack are written
     /// straight back into `rwc`.
     pub fn new(rwc: Arc<ReadWriteCloser>, addr: Ipv6Addr, mtu: usize) -> Arc<Netstack> {
+        let mtu = mtu.clamp(1280, MAX_IP_PACKET);
         let (tx, mut tx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let notify = Arc::new(Notify::new());
         let inner = Arc::new(Inner {
@@ -765,7 +770,9 @@ fn drive_conn(conn: &mut Conn, sockets: &mut SocketSet<'static>) -> bool {
     loop {
         if conn.pending_out.is_none() {
             match conn.out_rx.try_recv() {
-                Ok(packet) => conn.pending_out = Some(packet),
+                Ok(packet) => {
+                    conn.pending_out = Some(packet)
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     socket.close();
@@ -835,12 +842,23 @@ fn drive_conn(conn: &mut Conn, sockets: &mut SocketSet<'static>) -> bool {
         }
     }
 
-    // Signal EOF to the reader once the remote closed its sending half.
-    if !socket.may_recv() && !socket.can_recv() {
+    // Signal EOF to the reader once the receive half is definitively done
+    // (remote FIN processed and its data drained). The connection-handshake
+    // states (SynSent/SynReceived) also report `may_recv == false` but must
+    // not be mistaken for EOF.
+    let state = socket.state();
+    let receive_done = matches!(
+        state,
+        tcp::State::CloseWait
+            | tcp::State::Closing
+            | tcp::State::LastAck
+            | tcp::State::Closed
+            | tcp::State::TimeWait
+    ) && !socket.can_recv();
+    if receive_done {
         conn.in_tx = None;
     }
 
-    let state = socket.state();
     let finished = matches!(state, tcp::State::Closed | tcp::State::TimeWait)
         && conn.pending_out.is_none()
         && conn.pending_in.is_empty();
