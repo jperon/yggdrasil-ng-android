@@ -27,6 +27,9 @@ use yggdrasil::core::Core;
 use yggdrasil::firewall::Firewall;
 use yggdrasil::ipv6rwc::ReadWriteCloser;
 
+use crate::netstack::Netstack;
+use crate::socks::SocksServer;
+
 /// Bounded Java -> native queue. When full, `sendBuffer` drops the packet
 /// (returns JNI_FALSE) instead of blocking the Java reader thread.
 const WRITER_CHANNEL_CAPACITY: usize = 1024;
@@ -60,8 +63,12 @@ struct Node {
     writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     /// Background tasks spawned for this node (reader, writer, key seed).
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Local TCP port (SOCKS5 listener); populated by the Phase C stub.
-    #[allow(dead_code)]
+    /// Active smoltcp stack shared with the reader task; `None` means the
+    /// node is in VPN mode and packets go to the Java `recvBuffer`.
+    netstack_slot: Arc<Mutex<Option<Arc<Netstack>>>>,
+    /// Running SOCKS5 server, if any.
+    socks: Option<SocksServer>,
+    /// Local TCP port of the SOCKS5 listener (0 when stopped).
     port: u16,
 }
 
@@ -165,17 +172,25 @@ async fn build_node(toml: String) -> Result<Node, String> {
     let (tx_to_java, rx_to_java) = mpsc::channel::<Vec<u8>>();
     let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
 
-    // Reader: mesh -> Java. Breaks on core shutdown, dropping the sender so
-    // recvBuffer reports Disconnected (-> 0). `java_tx` is kept as a separate
-    // clone for the DNS relay to inject replies.
+    // Slot shared with the reader task: when a netstack is installed (SOCKS
+    // mode) the reader feeds it instead of the Java packet queue. Left `None`
+    // in VPN mode so the existing data path is unchanged.
+    let netstack_slot: Arc<Mutex<Option<Arc<Netstack>>>> = Arc::new(Mutex::new(None));
+
+    // Reader: mesh -> Java (VPN mode) or -> smoltcp (SOCKS mode). Breaks on
+    // core shutdown, dropping the sender so recvBuffer reports Disconnected
+    // (-> 0). `java_tx` is kept as a separate clone for the DNS relay.
     let java_tx = tx_to_java.clone();
     let reader_rwc = rwc.clone();
+    let reader_slot = netstack_slot.clone();
     tasks.push(tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         loop {
             match reader_rwc.read(&mut buf).await {
                 Ok(pkt) => {
-                    if tx_to_java.send(pkt.to_vec()).is_err() {
+                    if let Some(netstack) = reader_slot.lock().unwrap().clone() {
+                        netstack.inject(pkt);
+                    } else if tx_to_java.send(pkt.to_vec()).is_err() {
                         break;
                     }
                 }
@@ -206,6 +221,8 @@ async fn build_node(toml: String) -> Result<Node, String> {
         java_tx,
         writer_tx: Some(writer_tx),
         tasks,
+        netstack_slot,
+        socks: None,
         port: 0,
     })
 }
@@ -222,6 +239,15 @@ fn stop_current() {
 }
 
 fn stop_node(node: &mut Node) {
+    // Stop the SOCKS server and the smoltcp stack before the node tasks, so
+    // the reader cannot inject into a stack being torn down.
+    if let Some(server) = node.socks.take() {
+        server.shutdown();
+    }
+    if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
+        netstack.shutdown();
+    }
+    node.port = 0;
     // Abort the bridge tasks first so nothing is mid-read/write when the core
     // goes away (avoids spurious "RWC read error" noise on shutdown).
     for task in node.tasks.drain(..) {
@@ -567,17 +593,70 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_getVe
 }
 
 // ---------------------------------------------------------------------------
-// SOCKS5 stubs (Phase C). The symbols above all carry a body; these three keep
-// their Phase A stub behavior on purpose.
+// SOCKS5 mode (Phase C)
 // ---------------------------------------------------------------------------
 
+/// Start the smoltcp stack (if not already running) and the SOCKS5 listener.
+/// Returns true when the listener is open. Requires a running node.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_startSocks(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
-    _listen_addr: JString,
+    listen_addr: JString,
 ) -> jboolean {
-    JNI_FALSE
+    let addr_str: String = match env.get_string(&listen_addr) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            tracing::error!("startSocks: cannot read address string: {:?}", e);
+            return JNI_FALSE;
+        }
+    };
+    let addr: SocketAddr = match addr_str.parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            tracing::error!("startSocks: invalid listen address {:?}: {}", addr_str, e);
+            return JNI_FALSE;
+        }
+    };
+
+    let mut guard = NODE.lock().unwrap();
+    let Some(node) = guard.as_mut() else {
+        tracing::warn!("startSocks: no node running");
+        return JNI_FALSE;
+    };
+
+    // A previous server, if any, is replaced.
+    if let Some(server) = node.socks.take() {
+        server.shutdown();
+    }
+
+    let netstack = match node.netstack_slot.lock().unwrap().clone() {
+        Some(netstack) => netstack,
+        None => {
+            let address = Ipv6Addr::from(node.core.address().0);
+            let mtu = node.core.mtu() as usize;
+            let rwc = node.rwc.clone();
+            let netstack = runtime().block_on(async move { Netstack::new(rwc, address, mtu) });
+            *node.netstack_slot.lock().unwrap() = Some(netstack.clone());
+            netstack
+        }
+    };
+
+    match runtime().block_on(SocksServer::start(addr, netstack.clone())) {
+        Ok(server) => {
+            node.port = server.local_addr().port();
+            node.socks = Some(server);
+            tracing::info!("SOCKS5 listening on {}", addr_str);
+            JNI_TRUE
+        }
+        Err(e) => {
+            tracing::error!("startSocks: {}", e);
+            if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
+                netstack.shutdown();
+            }
+            JNI_FALSE
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -585,6 +664,17 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_stopS
     _env: JNIEnv,
     _class: JClass,
 ) {
+    let mut guard = NODE.lock().unwrap();
+    let Some(node) = guard.as_mut() else {
+        return;
+    };
+    if let Some(server) = node.socks.take() {
+        server.shutdown();
+    }
+    if let Some(netstack) = node.netstack_slot.lock().unwrap().take() {
+        netstack.shutdown();
+    }
+    node.port = 0;
 }
 
 #[unsafe(no_mangle)]
@@ -592,7 +682,15 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_socks
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    env.new_string("").unwrap().into_raw()
+    let address = {
+        let guard = NODE.lock().unwrap();
+        guard
+            .as_ref()
+            .and_then(|node| node.socks.as_ref())
+            .map(|server| server.local_addr().to_string())
+            .unwrap_or_default()
+    };
+    env.new_string(address).unwrap().into_raw()
 }
 
 #[cfg(test)]

@@ -78,10 +78,12 @@ enum Command {
         dst: SocketAddrV6,
         reply: oneshot::Sender<Result<TcpConn, String>>,
     },
+    #[allow(dead_code)]
     TcpListen {
         port: u16,
         reply: oneshot::Sender<Result<TcpListener, String>>,
     },
+    #[allow(dead_code)]
     UdpBind {
         port: u16,
         reply: oneshot::Sender<Result<UdpHandle, String>>,
@@ -179,6 +181,7 @@ pub struct TcpConn {
     leftover: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl TcpConn {
     /// Read up to `buf.len()` bytes. Returns `Ok(0)` on clean EOF.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -208,6 +211,7 @@ impl TcpConn {
     }
 
     /// Close the transmit half (sends a FIN once the buffer drains).
+    #[allow(dead_code)]
     pub fn close(&mut self) {
         self.out_tx = None;
         self.wake.notify_one();
@@ -274,10 +278,12 @@ impl TcpWriteHalf {
 }
 
 /// A TCP listener inside the mesh.
+#[allow(dead_code)]
 pub struct TcpListener {
     incoming: mpsc::Receiver<TcpConn>,
 }
 
+#[allow(dead_code)]
 impl TcpListener {
     /// Wait for the next inbound connection.
     pub async fn accept(&mut self) -> Option<TcpConn> {
@@ -285,13 +291,16 @@ impl TcpListener {
     }
 }
 
-/// A UDP socket bound on the mesh.
+/// A UDP socket bound on the mesh. Unused until the SOCKS UDP ASSOCIATE step,
+/// hence the targeted `dead_code` allow.
+#[allow(dead_code)]
 pub struct UdpHandle {
     out_tx: mpsc::Sender<(Vec<u8>, SocketAddrV6)>,
     in_rx: mpsc::Receiver<(Vec<u8>, SocketAddrV6)>,
     wake: Arc<Notify>,
 }
 
+#[allow(dead_code)]
 impl UdpHandle {
     pub async fn send_to(&self, data: &[u8], dst: SocketAddrV6) -> io::Result<()> {
         self.out_tx
@@ -396,6 +405,7 @@ impl Netstack {
     }
 
     /// Listen for TCP connections on the given mesh port.
+    #[allow(dead_code)]
     pub async fn listen_tcp(&self, port: u16) -> Result<TcpListener, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.push(Command::TcpListen {
@@ -408,6 +418,7 @@ impl Netstack {
     }
 
     /// Bind a UDP socket on the given mesh port.
+    #[allow(dead_code)]
     pub async fn udp_bind(&self, port: u16) -> Result<UdpHandle, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.push(Command::UdpBind {
