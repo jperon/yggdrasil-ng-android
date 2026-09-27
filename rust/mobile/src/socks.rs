@@ -1,10 +1,11 @@
 //! SOCKS5 server (RFC 1928) terminating TCP connections inside the mesh.
 //!
 //! Only the "no authentication" method is offered. CONNECT is supported for
-//! IPv6 destinations inside `200::/7` (forwarded to the netstack); IPv4 and
-//! IPv6 outside the mesh are rejected as not allowed, domains as address type
-//! not supported (the `.y` resolver lands in a later step), BIND as command
-//! not supported. UDP ASSOCIATE relays datagrams to and from the mesh.
+//! IPv6 destinations inside `200::/7` (forwarded to the netstack) and for
+//! domain names inside the configured zone, which are resolved to an AAAA
+//! record through dhtdns. IPv4, out-of-zone IPv6 and out-of-zone names are
+//! rejected as not allowed/unreachable, BIND as command not supported. UDP
+//! ASSOCIATE relays datagrams to and from the mesh.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -16,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use yggdrasil::address::is_valid_address;
 
+use crate::dns_relay;
 use crate::netstack::{Netstack, TcpConn};
 use crate::udpgw;
 
@@ -338,24 +340,26 @@ async fn handle_client(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Re
             let Address::Ipv6(ip) = address else {
                 unreachable!("is_mesh_address only accepts IPv6");
             };
-            let dst = SocketAddrV6::new(ip, port, 0, 0);
-            match tokio::time::timeout(CONNECT_TIMEOUT, netstack.connect_tcp(dst)).await {
-                Ok(Ok(conn)) => {
-                    stream.write_all(&reply(REP_SUCCEEDED)).await?;
-                    copy_bidirectional(stream, conn).await;
+            connect_and_copy(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
+        }
+        Request::Connect(Address::Domain(name), port) => {
+            // Only names inside the configured zone are resolvable: they are
+            // looked up as AAAA records through dhtdns.
+            let resolved = match dns_relay::snapshot() {
+                Some(cfg) if dns_relay::in_zone(&name, &cfg.zone) => {
+                    dns_relay::resolve_aaaa(&cfg, &name).await
                 }
-                Ok(Err(e)) => {
-                    tracing::debug!("socks connect refused: {}", e);
-                    stream.write_all(&reply(REP_CONNECTION_REFUSED)).await?;
+                _ => None,
+            };
+            match resolved {
+                Some(ip) => {
+                    connect_and_copy(stream, netstack, SocketAddrV6::new(ip, port, 0, 0)).await?;
                 }
-                Err(_) => {
-                    tracing::debug!("socks connect timed out");
+                None => {
+                    tracing::debug!("socks connect: name {:?} not resolvable", name);
                     stream.write_all(&reply(REP_HOST_UNREACHABLE)).await?;
                 }
             }
-        }
-        Request::Connect(Address::Domain(_), _) => {
-            stream.write_all(&reply(REP_ATYP_NOT_SUPPORTED)).await?;
         }
         Request::Connect(_, _) => {
             stream.write_all(&reply(REP_NOT_ALLOWED)).await?;
@@ -365,6 +369,30 @@ async fn handle_client(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Re
         }
         Request::Bind | Request::Unsupported(_) => {
             stream.write_all(&reply(REP_CMD_NOT_SUPPORTED)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Open a mesh TCP connection to `dst` and, on success, copy data both ways.
+/// Every failure is reported to the client as the matching SOCKS5 reply.
+async fn connect_and_copy(
+    mut stream: TcpStream,
+    netstack: Arc<Netstack>,
+    dst: SocketAddrV6,
+) -> io::Result<()> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, netstack.connect_tcp(dst)).await {
+        Ok(Ok(conn)) => {
+            stream.write_all(&reply(REP_SUCCEEDED)).await?;
+            copy_bidirectional(stream, conn).await;
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("socks connect refused: {}", e);
+            stream.write_all(&reply(REP_CONNECTION_REFUSED)).await?;
+        }
+        Err(_) => {
+            tracing::debug!("socks connect timed out");
+            stream.write_all(&reply(REP_HOST_UNREACHABLE)).await?;
         }
     }
     Ok(())

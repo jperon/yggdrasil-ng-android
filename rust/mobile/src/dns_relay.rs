@@ -290,6 +290,106 @@ pub async fn relay(cfg: RelayConfig, pkt: Vec<u8>, inject: std::sync::mpsc::Send
 }
 
 // ---------------------------------------------------------------------------
+// DNS query/answer helpers (CONNECT by name)
+// ---------------------------------------------------------------------------
+
+/// Build a DNS query for `name`/`qtype` (IN class), or `None` when the name is
+/// empty, has an empty label or a label longer than 63 bytes. The question is
+/// appended uncompressed, so `query_name` can always read it back.
+pub fn build_query(name: &str, qtype: u16) -> Option<Vec<u8>> {
+    let name = name.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(12 + name.len() + 6);
+    out.extend_from_slice(&rand::random::<u16>().to_be_bytes()); // ID
+    out.extend_from_slice(&[0x01, 0x00]); // flags: RD
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR counts
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+    Some(out)
+}
+
+/// Advance past a DNS name starting at `pos`. Compression pointers are
+/// accepted (two bytes) since answers routinely use them; anything truncated
+/// or malformed yields `None`.
+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        if pos >= buf.len() {
+            return None;
+        }
+        let len = buf[pos] as usize;
+        if len & 0xC0 == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return None;
+            }
+            return Some(pos + 2);
+        }
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len > 63 {
+            return None;
+        }
+        pos += 1 + len;
+    }
+}
+
+/// Return the address of the first AAAA (type 28, class IN) record of a DNS
+/// response, or `None` when the message is truncated or holds no such record.
+pub fn parse_first_aaaa(response: &[u8]) -> Option<Ipv6Addr> {
+    if response.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_name(response, pos)?;
+        pos += 4;
+        if pos > response.len() {
+            return None;
+        }
+    }
+    for _ in 0..ancount {
+        pos = skip_name(response, pos)?;
+        if pos + 10 > response.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([response[pos], response[pos + 1]]);
+        let class = u16::from_be_bytes([response[pos + 2], response[pos + 3]]);
+        let rdlength = u16::from_be_bytes([response[pos + 8], response[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlength > response.len() {
+            return None;
+        }
+        if rtype == 28 && class == 1 && rdlength == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&response[pos..pos + 16]);
+            return Some(Ipv6Addr::from(octets));
+        }
+        pos += rdlength;
+    }
+    None
+}
+
+/// Ask dhtdns for the AAAA record of `name`. Used by CONNECT by name.
+pub async fn resolve_aaaa(cfg: &RelayConfig, name: &str) -> Option<Ipv6Addr> {
+    let query = build_query(name, 28)?;
+    let response = udp_exchange(cfg.dhtdns, &query, Duration::from_secs(2)).await?;
+    parse_first_aaaa(&response)
+}
+
+// ---------------------------------------------------------------------------
 // Local DNS listener (SOCKS mode)
 // ---------------------------------------------------------------------------
 
@@ -434,5 +534,39 @@ mod tests {
         assert!(in_zone("y", "y"));
         assert!(!in_zone("example.com", "y"));
         assert!(!in_zone("xy", "y"));
+    }
+
+    #[test]
+    fn build_query_roundtrips_name() {
+        let q = build_query("peron.y", 28).expect("valid name");
+        assert_eq!(u16::from_be_bytes([q[4], q[5]]), 1, "qdcount = 1");
+        assert_eq!(query_name(&q).as_deref(), Some("peron.y"));
+        assert_eq!(u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]), 28);
+        assert_eq!(u16::from_be_bytes([q[q.len() - 2], q[q.len() - 1]]), 1);
+        assert_eq!(build_query("", 28), None);
+        assert_eq!(build_query("a..b", 28), None);
+    }
+
+    #[test]
+    fn parse_first_aaaa_reads_answer() {
+        let ip: Ipv6Addr = "200:1:2:3::9".parse().unwrap();
+        let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        resp.push(5);
+        resp.extend_from_slice(b"peron");
+        resp.extend_from_slice(&[1, b'y', 0]);
+        resp.extend_from_slice(&28u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        // Answer: name compressed to the question at offset 12.
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&28u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[0, 0, 0, 60]); // TTL
+        resp.extend_from_slice(&16u16.to_be_bytes());
+        resp.extend_from_slice(&ip.octets());
+        assert_eq!(parse_first_aaaa(&resp), Some(ip));
+
+        // Truncated record and empty answer section both yield None.
+        assert_eq!(parse_first_aaaa(&resp[..resp.len() - 1]), None);
+        assert_eq!(parse_first_aaaa(&[0u8; 12]), None);
     }
 }

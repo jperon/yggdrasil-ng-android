@@ -1617,6 +1617,124 @@ mod tests {
         out
     }
 
+    /// A minimal positive AAAA response for `name` (question echoed, one
+    /// compressed answer). `parse_first_aaaa` ignores the transaction ID, so
+    /// no need to track it.
+    fn aaaa_response(name: &str, ip: Ipv6Addr) -> Vec<u8> {
+        let mut resp = dns_query(name, 28);
+        resp[2] = 0x81; // QR = 1
+        resp[3] = 0x80; // RA
+        resp[6] = 0;
+        resp[7] = 1; // ANCOUNT = 1
+        resp.extend_from_slice(&[0xC0, 0x0C]); // name -> question at offset 12
+        resp.extend_from_slice(&28u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[0, 0, 0, 60]); // TTL
+        resp.extend_from_slice(&16u16.to_be_bytes());
+        resp.extend_from_slice(&ip.octets());
+        resp
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_connect_by_name_through_dhtdns() {
+        let outcome = tokio::time::timeout(Duration::from_secs(90), async {
+            let listen_port = free_tcp_port();
+            let (core_a, _rwc_a, netstack_a) =
+                start_test_node(vec![format!("tcp://[::1]:{}", listen_port)], Vec::new()).await;
+            let (core_b, _rwc_b, netstack_b) =
+                start_test_node(Vec::new(), vec![format!("tcp://[::1]:{}", listen_port)]).await;
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if core_b.get_peers().await.iter().any(|p| p.up) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "peering never came up");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            // TCP echo server on B.
+            let echo_port = 7777u16;
+            let mut listener = netstack_b.listen_tcp(echo_port).await.expect("listen");
+            tokio::spawn(async move {
+                if let Some(mut conn) = listener.accept().await {
+                    let mut buffer = vec![0u8; 4096];
+                    while let Ok(n) = conn.read(&mut buffer).await {
+                        if n == 0 || conn.write(&buffer[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            // Fake dhtdns answering "peron.y" with B's mesh address.
+            let b_address = Ipv6Addr::from(core_b.address().0);
+            let dhtdns = tokio::net::UdpSocket::bind("[::1]:0")
+                .await
+                .expect("dhtdns bind");
+            let dhtdns_addr = dhtdns.local_addr().expect("dhtdns addr");
+            let response = aaaa_response("peron.y", b_address);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((_n, peer)) = dhtdns.recv_from(&mut buf).await {
+                    let _ = dhtdns.send_to(&response, peer).await;
+                }
+            });
+            *crate::dns_relay::RELAY.lock().unwrap() = Some(crate::dns_relay::RelayConfig {
+                addr: None,
+                zone: "y".to_string(),
+                dhtdns: dhtdns_addr,
+                upstreams: Vec::new(),
+            });
+
+            let socks = SocksServer::start("127.0.0.1:0".parse().unwrap(), netstack_a.clone())
+                .await
+                .expect("socks start");
+            let mut client = TcpStream::connect(socks.local_addr())
+                .await
+                .expect("socks connect");
+            client.write_all(&[5, 1, 0]).await.expect("greeting");
+            let mut selection = [0u8; 2];
+            client.read_exact(&mut selection).await.expect("method reply");
+            assert_eq!(selection, [5, 0]);
+
+            // CONNECT by name: "peron.y" is in the zone, resolved via dhtdns.
+            let mut request = vec![5, 1, 0, 3, 7];
+            request.extend_from_slice(b"peron.y");
+            request.extend_from_slice(&echo_port.to_be_bytes());
+            client.write_all(&request).await.expect("connect request");
+            let mut response = [0u8; 22];
+            client
+                .read_exact(&mut response)
+                .await
+                .expect("connect reply");
+            assert_eq!(
+                response[1], 0,
+                "CONNECT by name must succeed, got {:#x}",
+                response[1]
+            );
+
+            client.write_all(b"hello").await.expect("client write");
+            let mut echoed = [0u8; 5];
+            client
+                .read_exact(&mut echoed)
+                .await
+                .expect("client read");
+            assert_eq!(&echoed, b"hello", "echoed bytes must match");
+
+            drop(client);
+            crate::dns_relay::clear();
+            socks.shutdown();
+            netstack_a.shutdown();
+            netstack_b.shutdown();
+            let _ = core_a.close().await;
+            let _ = core_b.close().await;
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "connect-by-name e2e test timed out after 90s");
+    }
+
     /// Fake UDP resolver that answers every query with fixed `answer`.
     async fn fake_resolver(answer: Vec<u8>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let sock = tokio::net::UdpSocket::bind("[::1]:0").await.expect("fake bind");
