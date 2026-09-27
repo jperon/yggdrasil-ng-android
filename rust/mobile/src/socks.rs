@@ -3,20 +3,21 @@
 //! Only the "no authentication" method is offered. CONNECT is supported for
 //! IPv6 destinations inside `200::/7` (forwarded to the netstack); IPv4 and
 //! IPv6 outside the mesh are rejected as not allowed, domains as address type
-//! not supported (the `.y` resolver lands in a later step), BIND and
-//! UDP ASSOCIATE as command not supported.
+//! not supported (the `.y` resolver lands in a later step), BIND as command
+//! not supported. UDP ASSOCIATE relays datagrams to and from the mesh.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use yggdrasil::address::is_valid_address;
 
 use crate::netstack::{Netstack, TcpConn};
+use crate::udpgw;
 
 pub const VERSION: u8 = 0x05;
 
@@ -165,6 +166,33 @@ pub fn reply(rep: u8) -> [u8; 22] {
     out[2] = 0;
     out[3] = ATYP_IPV6;
     out
+}
+
+/// A request reply carrying a concrete BND.ADDR/BND.PORT (UDP ASSOCIATE). The
+/// address family of `addr` picks the ATYP.
+pub fn reply_with(rep: u8, addr: SocketAddr) -> Vec<u8> {
+    match addr {
+        SocketAddr::V4(a) => {
+            let mut out = vec![0u8; 10];
+            out[0] = VERSION;
+            out[1] = rep;
+            out[2] = 0;
+            out[3] = ATYP_IPV4;
+            out[4..8].copy_from_slice(&a.ip().octets());
+            out[8..10].copy_from_slice(&a.port().to_be_bytes());
+            out
+        }
+        SocketAddr::V6(a) => {
+            let mut out = vec![0u8; 22];
+            out[0] = VERSION;
+            out[1] = rep;
+            out[2] = 0;
+            out[3] = ATYP_IPV6;
+            out[4..20].copy_from_slice(&a.ip().octets());
+            out[20..22].copy_from_slice(&a.port().to_be_bytes());
+            out
+        }
+    }
 }
 
 /// True when the destination is an IPv6 address inside the mesh `200::/7`.
@@ -332,10 +360,92 @@ async fn handle_client(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Re
         Request::Connect(_, _) => {
             stream.write_all(&reply(REP_NOT_ALLOWED)).await?;
         }
-        Request::Bind | Request::UdpAssociate | Request::Unsupported(_) => {
+        Request::UdpAssociate => {
+            handle_udp_associate(stream, netstack).await?;
+        }
+        Request::Bind | Request::Unsupported(_) => {
             stream.write_all(&reply(REP_CMD_NOT_SUPPORTED)).await?;
         }
     }
+    Ok(())
+}
+
+/// Relay one UDP ASSOCIATE session: bind a local UDP socket on the SOCKS
+/// listener's IP and an ephemeral mesh socket (one per association), tell the
+/// client the bound endpoint, then relay both ways until the control TCP
+/// connection closes. Only datagrams from the client's TCP IP are accepted.
+async fn handle_udp_associate(mut stream: TcpStream, netstack: Arc<Netstack>) -> io::Result<()> {
+    let local_ip = stream.local_addr()?.ip();
+    let client_ip = stream.peer_addr()?.ip();
+
+    // Bind on the same IP the SOCKS listener accepted on, port 0; the
+    // resulting endpoint is reported back as BND.ADDR/BND.PORT.
+    let udp = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+    let bound = udp.local_addr()?;
+
+    let mesh = match netstack.udp_bind(0).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            tracing::debug!("socks udp associate mesh bind: {}", e);
+            stream.write_all(&reply(REP_GENERAL_FAILURE)).await?;
+            return Ok(());
+        }
+    };
+
+    stream.write_all(&reply_with(REP_SUCCEEDED, bound)).await?;
+
+    let (mesh_tx, mut mesh_rx) = mesh.split();
+    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+
+    // Client -> mesh.
+    let udp_rx = udp.clone();
+    let client_rx = client.clone();
+    let uplink = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = udp_rx.recv_from(&mut buf).await else {
+                break;
+            };
+            if peer.ip() != client_ip {
+                continue;
+            }
+            let Some((dst, dport, payload)) = udpgw::parse_udp_request(&buf[..n]) else {
+                continue;
+            };
+            if !is_valid_address(&dst.octets()) {
+                continue;
+            }
+            *client_rx.lock().unwrap() = Some(peer);
+            let _ = mesh_tx
+                .send_to(payload, SocketAddrV6::new(dst, dport, 0, 0))
+                .await;
+        }
+    });
+
+    // Mesh -> client.
+    let udp_tx = udp.clone();
+    let client_tx = client.clone();
+    let downlink = tokio::spawn(async move {
+        loop {
+            let Ok((data, src)) = mesh_rx.recv_from().await else {
+                break;
+            };
+            let Some(peer) = *client_tx.lock().unwrap() else {
+                continue;
+            };
+            let datagram = udpgw::build_udp_datagram(*src.ip(), src.port(), &data);
+            let _ = udp_tx.send_to(&datagram, peer).await;
+        }
+    });
+
+    // The association ends when the control connection closes. The client is
+    // not expected to send anything on it, so a read until EOF is enough.
+    let (mut read_half, _write_half) = stream.into_split();
+    let mut byte = [0u8; 1];
+    let _ = read_half.read(&mut byte).await;
+
+    uplink.abort();
+    downlink.abort();
     Ok(())
 }
 
@@ -513,5 +623,21 @@ mod tests {
         assert_eq!(&success[4..], &[0u8; 18]);
         let refused = reply(REP_CONNECTION_REFUSED);
         assert_eq!(refused[1], REP_CONNECTION_REFUSED);
+    }
+
+    #[test]
+    fn reply_with_carries_bound_endpoint() {
+        let v4: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let r = reply_with(REP_SUCCEEDED, v4);
+        assert_eq!(r.len(), 10);
+        assert_eq!(&r[..4], &[VERSION, REP_SUCCEEDED, 0, ATYP_IPV4]);
+        assert_eq!(&r[4..8], &[127, 0, 0, 1]);
+        assert_eq!(&r[8..10], &1234u16.to_be_bytes());
+
+        let v6: SocketAddr = "[::1]:5353".parse().unwrap();
+        let r = reply_with(REP_SUCCEEDED, v6);
+        assert_eq!(r.len(), 22);
+        assert_eq!(&r[..4], &[VERSION, REP_SUCCEEDED, 0, ATYP_IPV6]);
+        assert_eq!(&r[20..22], &5353u16.to_be_bytes());
     }
 }

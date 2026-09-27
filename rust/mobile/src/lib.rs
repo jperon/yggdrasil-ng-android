@@ -1487,6 +1487,123 @@ mod tests {
         assert!(outcome.is_ok(), "gateway e2e test timed out after 90s");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_udp_associate_roundtrip() {
+        let outcome = tokio::time::timeout(Duration::from_secs(90), async {
+            let listen_port = free_tcp_port();
+            let (core_a, _rwc_a, netstack_a) =
+                start_test_node(vec![format!("tcp://[::1]:{}", listen_port)], Vec::new()).await;
+            let (core_b, _rwc_b, netstack_b) =
+                start_test_node(Vec::new(), vec![format!("tcp://[::1]:{}", listen_port)]).await;
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if core_b.get_peers().await.iter().any(|p| p.up) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "peering never came up");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            // Echo server on B's mesh port 7778.
+            let mut echo = netstack_b.udp_bind(7778).await.expect("mesh udp bind");
+            tokio::spawn(async move {
+                while let Ok((data, src)) = echo.recv_from().await {
+                    let _ = echo.send_to(&data, src).await;
+                }
+            });
+
+            let socks = SocksServer::start("127.0.0.1:0".parse().unwrap(), netstack_a.clone())
+                .await
+                .expect("socks start");
+            let mut client = TcpStream::connect(socks.local_addr())
+                .await
+                .expect("socks connect");
+            client.write_all(&[5, 1, 0]).await.expect("greeting");
+            let mut selection = [0u8; 2];
+            client.read_exact(&mut selection).await.expect("method reply");
+            assert_eq!(selection, [5, 0]);
+
+            // UDP ASSOCIATE with an unspecified IPv6 address.
+            let mut request = vec![5, 3, 0, 4];
+            request.extend_from_slice(&[0u8; 16]);
+            request.extend_from_slice(&[0, 0]);
+            client.write_all(&request).await.expect("associate request");
+            let mut head = [0u8; 4];
+            client.read_exact(&mut head).await.expect("associate reply head");
+            assert_eq!(head[0], 5);
+            assert_eq!(head[1], 0, "UDP ASSOCIATE must succeed");
+            let rest_len = match head[3] {
+                1 => 4 + 2,
+                4 => 16 + 2,
+                other => panic!("unexpected ATYP {:#x}", other),
+            };
+            let mut rest = vec![0u8; rest_len];
+            client.read_exact(&mut rest).await.expect("associate reply body");
+            let bnd = match head[3] {
+                1 => SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3])),
+                    u16::from_be_bytes([rest[4], rest[5]]),
+                ),
+                4 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&rest[..16]);
+                    SocketAddr::new(
+                        IpAddr::V6(Ipv6Addr::from(octets)),
+                        u16::from_be_bytes([rest[16], rest[17]]),
+                    )
+                }
+                _ => unreachable!(),
+            };
+
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("client udp bind");
+            let b_address = Ipv6Addr::from(core_b.address().0);
+            let mut buf = [0u8; 512];
+
+            // Warm up the mesh path (see the gateway test).
+            let warmup_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let probe = crate::udpgw::build_udp_datagram(b_address, 7778, b"warmup");
+                let _ = udp.send_to(&probe, bnd).await;
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_secs(1), udp.recv_from(&mut buf)).await
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < warmup_deadline,
+                    "mesh UDP path never became ready"
+                );
+            }
+            while udp.try_recv_from(&mut buf).is_ok() {}
+
+            let payload = b"association";
+            let datagram = crate::udpgw::build_udp_datagram(b_address, 7778, payload);
+            udp.send_to(&datagram, bnd).await.expect("udp send");
+            let (n, _) = tokio::time::timeout(Duration::from_secs(10), udp.recv_from(&mut buf))
+                .await
+                .expect("association reply timeout")
+                .expect("association reply");
+            let (src, sport, data) =
+                crate::udpgw::parse_udp_request(&buf[..n]).expect("parse reply");
+            assert_eq!(src, b_address, "reply source must be B");
+            assert_eq!(sport, 7778, "reply source port must be the echo port");
+            assert_eq!(data, payload, "payload must round-trip");
+
+            drop(client);
+            socks.shutdown();
+            netstack_a.shutdown();
+            netstack_b.shutdown();
+            let _ = core_a.close().await;
+            let _ = core_b.close().await;
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "associate e2e test timed out after 90s");
+    }
+
     /// Minimal uncompressed DNS query (IN class) for `name`.
     fn dns_query(name: &str, qtype: u16) -> Vec<u8> {
         let mut out = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
