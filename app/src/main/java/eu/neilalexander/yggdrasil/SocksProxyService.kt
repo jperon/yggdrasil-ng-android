@@ -108,6 +108,8 @@ class SocksProxyService : Service() {
             return
         }
 
+        NodeOwner.acquire(NodeOwner.Mode.SOCKS) { onEvicted() }
+
         val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
         multicastLock = wifi.createMulticastLock("Yggdrasil").apply {
             setReferenceCounted(false)
@@ -184,6 +186,12 @@ class SocksProxyService : Service() {
                 if (!started.get() || !dhtdnsActive) {
                     break
                 }
+                if (NativeBridge.socksAddress().isEmpty()) {
+                    // node gone behind our back: do not pretend to be running
+                    Log.w(TAG, "SOCKS5 node lost, stopping the proxy service")
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { stopProxy() }
+                    break
+                }
                 val upstreams = DhtdnsManager.upstreamServers(this)
                 if (upstreams != dhtdnsUpstreams) {
                     NativeBridge.stopDnsListener()
@@ -203,29 +211,44 @@ class SocksProxyService : Service() {
         dhtdnsMonitorThread?.start()
     }
 
-    private fun stopProxy() {
+    private fun stopProxy(evicted: Boolean = false) {
         if (!started.compareAndSet(true, false)) {
             return
         }
+        // evicted: the VPN mode took the node over; leave node and dhtdns alone
+        val ownsNode = !evicted && NodeOwner.release(NodeOwner.Mode.SOCKS)
         dhtdnsMonitorThread?.interrupt()
         dhtdnsMonitorThread = null
         if (dhtdnsActive) {
-            DhtdnsManager.stop()
-            NativeBridge.stopDnsListener()
-            NativeBridge.stopUdpGateway()
+            if (ownsNode) {
+                DhtdnsManager.stop()
+                NativeBridge.stopDnsListener()
+                NativeBridge.stopUdpGateway()
+            }
             dhtdnsActive = false
             dhtdnsUpstreams = null
         }
-        try {
-            NativeBridge.stopSocks()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to stop SOCKS5 proxy", e)
+        if (ownsNode) {
+            try {
+                NativeBridge.stopSocks()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to stop SOCKS5 proxy", e)
+            }
+            NativeBridge.stop()
         }
-        NativeBridge.stop()
         multicastLock?.release()
         multicastLock = null
         stopForeground(true)
         stopSelf()
+    }
+
+    /** The VPN mode took the shared node over: switch the SOCKS mode off. */
+    private fun onEvicted() {
+        Log.w(TAG, "VPN mode started: stopping SOCKS5 proxy")
+        PreferenceManager.getDefaultSharedPreferences(this).edit(commit = true) {
+            putBoolean(KEY_SOCKS_ENABLED, false)
+        }
+        stopProxy(evicted = true)
     }
 
     private fun createNotification(): Notification {
