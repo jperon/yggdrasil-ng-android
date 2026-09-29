@@ -851,6 +851,7 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
                 JNI_TRUE
             }
             None => {
+                tracing::warn!("startDnsListener: no running node");
                 listener.shutdown();
                 JNI_FALSE
             }
@@ -999,6 +1000,7 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
                 JNI_TRUE
             }
             None => {
+                tracing::warn!("startSocks: no running node");
                 server.shutdown();
                 if let Some(netstack) = netstack_slot.lock().unwrap().take() {
                     netstack.shutdown();
@@ -1121,6 +1123,7 @@ pub unsafe extern "system" fn Java_eu_neilalexander_yggdrasil_NativeBridge_start
                 JNI_TRUE
             }
             None => {
+                tracing::warn!("startUdpGateway: no running node");
                 gateway.shutdown();
                 JNI_FALSE
             }
