@@ -105,6 +105,8 @@ open class PacketTunnelProvider: VpnService() {
             return
         }
 
+        NodeOwner.acquire(NodeOwner.Mode.VPN) { onEvicted() }
+
         val notification = createServiceNotification(this, State.Enabled)
         startForeground(SERVICE_NOTIFICATION_ID, notification)
 
@@ -213,18 +215,25 @@ open class PacketTunnelProvider: VpnService() {
         LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
     }
 
-    private fun stop() {
+    private fun stop(evicted: Boolean = false) {
         if (!started.compareAndSet(true, false)) {
             return
         }
 
-        DhtdnsManager.stop()
-        NativeBridge.clearDnsRelay()
+        // evicted: the SOCKS mode took the node over; leave node and dhtdns alone
+        val ownsNode = !evicted && NodeOwner.release(NodeOwner.Mode.VPN)
+
+        if (ownsNode) {
+            DhtdnsManager.stop()
+            NativeBridge.clearDnsRelay()
+        }
         dhtdnsActive = false
         dhtdnsRelay = null
         dhtdnsUpstreams = null
 
-        NativeBridge.stop()
+        if (ownsNode) {
+            NativeBridge.stop()
+        }
 
         readerStream?.let {
             it.close()
@@ -264,6 +273,15 @@ open class PacketTunnelProvider: VpnService() {
         stopForeground(true)
         stopSelf()
         multicastLock?.release()
+    }
+
+    /** The SOCKS mode took the shared node over: switch the VPN mode off. */
+    private fun onEvicted() {
+        Log.w(TAG, "SOCKS mode started: stopping VPN")
+        PreferenceManager.getDefaultSharedPreferences(this).edit(commit = true) {
+            putBoolean(PREF_KEY_ENABLED, false)
+        }
+        stop(evicted = true)
     }
 
     private fun connect() {
