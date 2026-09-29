@@ -39,7 +39,7 @@ class MainActivity : AppCompatActivity() {
     private fun start() {
         val intent = Intent(this, PacketTunnelProvider::class.java)
         intent.action = PacketTunnelProvider.ACTION_START
-        startService(intent)
+        startServiceSafely(this, intent)
     }
 
     private var startVpnActivity = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -87,7 +87,7 @@ class MainActivity : AppCompatActivity() {
                 false -> {
                     val intent = Intent(this, PacketTunnelProvider::class.java)
                     intent.action = PacketTunnelProvider.ACTION_STOP
-                    startService(intent)
+                    startServiceSafely(this, intent)
                 }
             }
             val preferences = PreferenceManager.getDefaultSharedPreferences(this.baseContext)

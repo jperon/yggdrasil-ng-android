@@ -30,7 +30,7 @@ fun setSocksProxyEnabled(context: Context, enabled: Boolean) {
         if (preferences.getBoolean(PREF_KEY_ENABLED, false)) {
             val vpnIntent = Intent(context, PacketTunnelProvider::class.java)
             vpnIntent.action = PacketTunnelProvider.ACTION_STOP
-            context.startService(vpnIntent)
+            startServiceSafely(context, vpnIntent)
             preferences.edit(commit = true) { putBoolean(PREF_KEY_ENABLED, false) }
         }
         SocksProxyService.start(context)
@@ -56,13 +56,13 @@ class SocksProxyService : Service() {
         fun start(context: Context) {
             val intent = Intent(context, SocksProxyService::class.java)
             intent.action = ACTION_START
-            context.startService(intent)
+            startServiceSafely(context, intent)
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, SocksProxyService::class.java)
             intent.action = ACTION_STOP
-            context.startService(intent)
+            startServiceSafely(context, intent)
         }
     }
 
