@@ -9,6 +9,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <permission
+        android:name="eu.neilalexander.yggdrasilng.permission.CONTROL_SOCKS"
+        android:protectionLevel="signature" />
+
     <application
         android:name=".GlobalApplication"
         android:allowBackup="true"
@@ -55,7 +59,8 @@
         <service
             android:name=".SocksProxyService"
             android:foregroundServiceType="specialUse"
-            android:exported="false">
+            android:exported="true"
+            android:permission="eu.neilalexander.yggdrasilng.permission.CONTROL_SOCKS">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="local-socks5-proxy" />

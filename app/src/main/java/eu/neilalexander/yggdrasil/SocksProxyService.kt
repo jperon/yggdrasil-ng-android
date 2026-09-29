@@ -95,6 +95,7 @@ class SocksProxyService : Service() {
                 START_NOT_STICKY
             }
             ACTION_START -> {
+                startForeground(SOCKS_NOTIFICATION_ID, createNotification())
                 startProxy()
                 START_NOT_STICKY
             }
@@ -106,8 +107,6 @@ class SocksProxyService : Service() {
         if (!started.compareAndSet(false, true)) {
             return
         }
-
-        startForeground(SOCKS_NOTIFICATION_ID, createNotification())
 
         val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
         multicastLock = wifi.createMulticastLock("Yggdrasil").apply {
