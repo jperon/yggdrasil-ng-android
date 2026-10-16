@@ -109,6 +109,14 @@
     <string name="dhtdns_psk">PSK</string>
     <string name="dhtdns_peers">Peers</string>
     <string name="dhtdns_peers_hint">[address]:port, one per line</string>
+    <string name="dhtdns_local_section">Local network</string>
+    <string name="dhtdns_local_enable">Join the local network group</string>
+    <string name="dhtdns_local_hint">Peers are found automatically on the local network (broadcast on port 5354, never routed beyond the segment): nothing to enter, and no peer is pinned. The local group key can also be dropped in the psk-p file of the app\'s dhtdns storage folder (64 hexadecimal characters).</string>
+    <string name="dhtdns_local_zone">Local zone</string>
+    <string name="dhtdns_local_psk">Local group key</string>
+    <string name="dhtdns_invalid_local_zone">"local" is reserved for mDNS (RFC 6762), and must differ from the main zone. Use a single letter, e.g. p.</string>
+    <string name="dhtdns_local_zone_same">The local zone must differ from the main zone.</string>
+    <string name="dhtdns_invalid_local_psk">Must be 64 hexadecimal characters</string>
     <string name="dhtdns_hint">Takes effect the next time the VPN starts. While dhtdns is active, all DNS goes through the local relay: the zone to dhtdns, the rest to the configured DNS servers or those of the network.</string>
     <string name="dhtdns_socks_hint">In SOCKS mode, configure your VPN (e.g. RethinkDNS): SOCKS5 proxy 127.0.0.1:%1$s, DNS proxy 127.0.0.1:5553, and exclude this app from that VPN.</string>
     <string name="dhtdns_relay">Relay DNS server</string>

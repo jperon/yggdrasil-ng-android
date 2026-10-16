@@ -8,6 +8,14 @@
     <string name="dhtdns_psk">PSK</string>
     <string name="dhtdns_peers">Pairs</string>
     <string name="dhtdns_peers_hint">[adresse]:port, un par ligne</string>
+    <string name="dhtdns_local_section">Réseau local</string>
+    <string name="dhtdns_local_enable">Rejoindre le groupe du réseau local</string>
+    <string name="dhtdns_local_hint">Les pairs sont trouvés automatiquement sur le réseau local (diffusion sur le port 5354, jamais routée au-delà du segment) : rien à saisir, et aucun pair n\'est épinglé. La clé du groupe local peut aussi être déposée dans le fichier psk-p du dossier dhtdns du stockage de l\'application (64 caractères hexadécimaux).</string>
+    <string name="dhtdns_local_zone">Zone locale</string>
+    <string name="dhtdns_local_psk">Clé du groupe local</string>
+    <string name="dhtdns_invalid_local_zone">« local » est réservé à mDNS (RFC 6762) et doit différer de la zone principale. Utilisez une lettre, ex. p.</string>
+    <string name="dhtdns_local_zone_same">La zone locale doit différer de la zone principale.</string>
+    <string name="dhtdns_invalid_local_psk">Doit comporter 64 caractères hexadécimaux</string>
     <string name="dhtdns_hint">Pris en compte au prochain démarrage du VPN. Quand dhtdns est actif, tout le DNS passe par le relais local : la zone vers dhtdns, le reste vers les DNS configurés ou ceux du réseau.</string>
     <string name="dhtdns_socks_hint">En mode SOCKS, configurez votre VPN (ex. RethinkDNS) : proxy SOCKS5 127.0.0.1:%1$s, proxy DNS 127.0.0.1:5553, et excluez cette application de ce VPN.</string>
     <string name="dhtdns_relay">Serveur DNS du relais</string>

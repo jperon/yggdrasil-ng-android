@@ -19,6 +19,9 @@ const val KEY_DHTDNS_PSK = "dhtdns_psk"
 const val KEY_DHTDNS_PEERS = "dhtdns_peers"
 const val KEY_DHTDNS_ZONE = "dhtdns_zone"
 const val KEY_DHTDNS_RELAY = "dhtdns_relay"
+const val KEY_DHTDNS_LOCAL_ENABLED = "dhtdns_local_enabled"
+const val KEY_DHTDNS_LOCAL_ZONE = "dhtdns_local_zone"
+const val KEY_DHTDNS_LOCAL_PSK = "dhtdns_local_psk"
 
 object DhtdnsManager {
     private const val TAG = "dhtdns"
@@ -26,6 +29,8 @@ object DhtdnsManager {
     const val DHTDNS_DNS_PORT = 8053
     const val DHTDNS_GATEWAY = "[::1]:5355"
     const val DHTDNS_MESH_PORT = 5354
+    // Secondes entre deux diffusions de découverte locale.
+    const val DHTDNS_DISCOVERY_INTERVAL = 30
     // Pas 5353, qui est le port mDNS du système.
     const val SOCKS_DNS_LISTEN = "127.0.0.1:5553"
 
@@ -64,6 +69,38 @@ object DhtdnsManager {
     fun psk(context: Context): String =
         preferences(context).getString(KEY_DHTDNS_PSK, "") ?: ""
 
+    // Groupe du réseau local : pairs trouvés par découverte automatique
+    // (diffusion 255.255.255.255 sur le port DHT), donc AUCUN pair à
+    // renseigner et aucun pair épinglé. Sa clé est distincte de celle du groupe
+    // principal : deux groupes de même clé sont un seul groupe.
+    fun localEnabled(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_DHTDNS_LOCAL_ENABLED, false)
+
+    fun localZone(context: Context): String =
+        preferences(context).getString(KEY_DHTDNS_LOCAL_ZONE, "p") ?: "p"
+
+    fun localPsk(context: Context): String {
+        val pref = preferences(context).getString(KEY_DHTDNS_LOCAL_PSK, "") ?: ""
+        if (PSK_RE.matches(pref)) return pref
+        // Repli « fichier de clé » : 64 caractères hexadécimaux sont pénibles à
+        // saisir sur une liseuse. La clé peut être déposée dans
+        // <stockage externe>/Android/data/<paquet>/files/dhtdns/psk-p ; elle est
+        // lue telle quelle, et le chemin est montré à l'utilisateur.
+        val file = localPskFile(context)
+        if (file.exists()) {
+            val text = file.readText().trim()
+            if (PSK_RE.matches(text)) return text
+        }
+        return pref
+    }
+
+    // Chemin de la clé du groupe local (repli quand le réglage est vide).
+    fun localPskFile(context: Context): File {
+        val dir = File(context.getExternalFilesDir(null), "dhtdns")
+        dir.mkdirs()
+        return File(dir, "psk-p")
+    }
+
     fun peers(context: Context): List<String> =
         (preferences(context).getString(KEY_DHTDNS_PEERS, "") ?: "")
             .lines()
@@ -90,6 +127,22 @@ object DhtdnsManager {
                 return context.getString(R.string.dhtdns_invalid_peer, peer)
             }
         }
+        if (localEnabled(context)) {
+            val localZone = localZone(context)
+            // « local » est le domaine spécial de mDNS (RFC 6762) : un groupe
+            // de ce nom entrerait en conflit avec la résolution locale du
+            // système. Une lettre, comme « y », évite tout recoupement avec un
+            // TLD standard.
+            if (!NAME_RE.matches(localZone) || localZone == "local" || localZone == "localhost") {
+                return context.getString(R.string.dhtdns_invalid_local_zone, localZone)
+            }
+            if (localZone == zone(context)) {
+                return context.getString(R.string.dhtdns_local_zone_same)
+            }
+            if (!PSK_RE.matches(localPsk(context))) {
+                return context.getString(R.string.dhtdns_invalid_local_psk)
+            }
+        }
         return null
     }
 
@@ -101,6 +154,56 @@ object DhtdnsManager {
         val peerList = peers(context).joinToString(", ") { "\"$it\"" }
         val listen = if (socksGateway != null) "::1" else "::"
         val socks5Udp = if (socksGateway != null) "socks5_udp = \"$socksGateway\"\n" else ""
+        // Forme [[groups]] dès qu'un second groupe est déclaré : dans cette
+        // forme, [dns] zone est EXCLU (la zone est portée par chaque groupe) et
+        // [group] l'est aussi. Un nœud peut donc appartenir au réseau Yggdrasil
+        // ET au réseau local sans perdre l'un ou l'autre.
+        val localEnabled = localEnabled(context)
+        // La découverte n'est armée QUE si le groupe local est actif : sinon le
+        // démon se mettrait à diffuser sur le réseau local pour le seul groupe
+        // principal, ce qui n'est pas ce que l'utilisateur a demandé. Repli sur
+        // `false` en mode relais SOCKS (pas de segment local à couvrir).
+        val discovery = if (localEnabled && socksGateway == null) {
+            // Découverte locale : diffusion 255.255.255.255 sur le port DHT,
+            // que le noyau ne route jamais au-delà du segment. Aucun pair à
+            // renseigner. Désactivée en mode relais SOCKS (pas de segment local
+            // à couvrir, la sortie passe par la passerelle).
+            "discovery = true\n" +
+            "discovery_interval = $DHTDNS_DISCOVERY_INTERVAL\n"
+        } else {
+            "discovery = false\n"
+        }
+        val localGroup = if (localEnabled) {
+            "\n[[groups]]\n" +
+            "# Groupe du réseau local : pairs trouvés par découverte, donc\n" +
+            "# aucun pair à configurer (et aucun épinglage).\n" +
+            "zone = \"${localZone(context)}\"\n" +
+            "psk = \"${localPsk(context)}\"\n" +
+            "peers = []\n"
+        } else {
+            ""
+        }
+        // Les deux formes de configuration dhtdns sont EXCLUSIVES l'une de
+        // l'autre : `[group]` + `[dns] zone` d'un côté, `[[groups]]` de l'autre
+        // (la zone est alors portée par chaque groupe). Les mélanger fait
+        // échouer le chargement (« [dns] zone et [[groups]] sont exclusifs »).
+        // On garde donc la forme historique mono-groupe tant que le groupe
+        // local n'est pas activé : une mise à jour ne casse rien, et le
+        // basculement vers `[[groups]]` n'a lieu qu'au moment où l'utilisateur
+        // rejoint le réseau local.
+        val groupsBlock =
+            if (localEnabled) {
+                "[[groups]]\n" +
+                "psk = \"${psk(context)}\"\n" +
+                "zone = \"${zone(context)}\"\n" +
+                "peers = [ $peerList ]\n" +
+                localGroup
+            } else {
+                "[group]\n" +
+                "psk = \"${psk(context)}\"\n" +
+                "peers = [ $peerList ]\n"
+            }
+        val dnsZone = if (localEnabled) "" else "zone = \"${zone(context)}\"\n"
         val text = "" +
             "[node]\n" +
             "name = \"${name(context)}\"\n" +
@@ -111,14 +214,14 @@ object DhtdnsManager {
             "state_dir = \"${stateDir.path}\"\n" +
             "id_file = \"${File(stateDir, "node.id").path}\"\n" +
             "\n" +
-            "[group]\n" +
-            "psk = \"${psk(context)}\"\n" +
-            "peers = [ $peerList ]\n" +
+            discovery +
+            "\n" +
+            groupsBlock +
             "\n" +
             "[dns]\n" +
             "listen = \"::1\"\n" +
             "port = $DHTDNS_DNS_PORT\n" +
-            "zone = \"${zone(context)}\"\n" +
+            dnsZone +
             "ttl = 300\n" +
             "\n" +
             "[host]\n" +

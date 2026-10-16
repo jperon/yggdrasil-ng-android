@@ -21,6 +21,9 @@ class DhtdnsActivity : AppCompatActivity() {
     private lateinit var zoneEntry: EditText
     private lateinit var pskEntry: EditText
     private lateinit var peersEntry: EditText
+    private lateinit var localEnabledSwitch: Switch
+    private lateinit var localZoneEntry: EditText
+    private lateinit var localPskEntry: EditText
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
     private lateinit var socksHintView: TextView
@@ -30,6 +33,10 @@ class DhtdnsActivity : AppCompatActivity() {
     private val nameRe = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
     private val pskRe = Regex("^[0-9a-fA-F]{64}$")
     private val peerRe = Regex("^\\[[0-9a-fA-F:]+\\]:[0-9]{1,5}$")
+
+    // « local » et « localhost » sont réservés à mDNS (RFC 6762) : un groupe de
+    // ce nom entrerait en conflit avec la résolution locale du système.
+    private fun isReservedZone(zone: String) = zone == "local" || zone == "localhost"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,6 +49,9 @@ class DhtdnsActivity : AppCompatActivity() {
         zoneEntry = findViewById(R.id.dhtdnsZone)
         pskEntry = findViewById(R.id.dhtdnsPsk)
         peersEntry = findViewById(R.id.dhtdnsPeers)
+        localEnabledSwitch = findViewById(R.id.dhtdnsLocalEnabled)
+        localZoneEntry = findViewById(R.id.dhtdnsLocalZone)
+        localPskEntry = findViewById(R.id.dhtdnsLocalPsk)
         statusView = findViewById(R.id.dhtdnsStatus)
         logView = findViewById(R.id.dhtdnsLog)
         socksHintView = findViewById(R.id.dhtdnsSocksHint)
@@ -55,6 +65,9 @@ class DhtdnsActivity : AppCompatActivity() {
         pskEntry.setText(preferences.getString(KEY_DHTDNS_PSK, ""), TextView.BufferType.EDITABLE)
         peersEntry.setText(preferences.getString(KEY_DHTDNS_PEERS, ""), TextView.BufferType.EDITABLE)
         enabledSwitch.isChecked = preferences.getBoolean(KEY_DHTDNS_ENABLED, false)
+        localEnabledSwitch.isChecked = preferences.getBoolean(KEY_DHTDNS_LOCAL_ENABLED, false)
+        localZoneEntry.setText(preferences.getString(KEY_DHTDNS_LOCAL_ZONE, "p"), TextView.BufferType.EDITABLE)
+        localPskEntry.setText(preferences.getString(KEY_DHTDNS_LOCAL_PSK, ""), TextView.BufferType.EDITABLE)
 
         if (!available) {
             enabledSwitch.isEnabled = false
@@ -62,6 +75,9 @@ class DhtdnsActivity : AppCompatActivity() {
             zoneEntry.isEnabled = false
             pskEntry.isEnabled = false
             peersEntry.isEnabled = false
+            localEnabledSwitch.isEnabled = false
+            localZoneEntry.isEnabled = false
+            localPskEntry.isEnabled = false
         }
 
         enabledSwitch.setOnCheckedChangeListener { _, isChecked ->
@@ -99,6 +115,30 @@ class DhtdnsActivity : AppCompatActivity() {
                 .firstOrNull { it.isNotEmpty() && !peerRe.matches(it) }
             peersEntry.error = if (invalid == null) null
                 else getString(R.string.dhtdns_invalid_peer, invalid)
+            refreshStatus()
+        }
+
+        findViewById<android.view.View>(R.id.dhtdnsLocalEnableRow).setOnClickListener {
+            if (localEnabledSwitch.isEnabled) {
+                localEnabledSwitch.toggle()
+            }
+        }
+        localEnabledSwitch.setOnCheckedChangeListener { _, isChecked ->
+            preferences.edit { putBoolean(KEY_DHTDNS_LOCAL_ENABLED, isChecked) }
+            refreshStatus()
+        }
+        localZoneEntry.doOnTextChanged { text, _, _, _ ->
+            preferences.edit { putString(KEY_DHTDNS_LOCAL_ZONE, text.toString()) }
+            localZoneEntry.error = if (nameRe.matches(text.toString()) && !isReservedZone(text.toString()))
+                null
+                else getString(R.string.dhtdns_invalid_local_zone, text.toString())
+            refreshStatus()
+        }
+        localPskEntry.doOnTextChanged { text, _, _, _ ->
+            preferences.edit { putString(KEY_DHTDNS_LOCAL_PSK, text.toString()) }
+            localPskEntry.error = if (pskRe.matches(text.toString()))
+                null
+                else getString(R.string.dhtdns_invalid_local_psk)
             refreshStatus()
         }
 
