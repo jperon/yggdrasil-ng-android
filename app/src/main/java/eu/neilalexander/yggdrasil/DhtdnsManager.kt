@@ -177,7 +177,11 @@ object DhtdnsManager {
             "\n[[groups]]\n" +
             "# Groupe du réseau local : pairs trouvés par découverte, donc\n" +
             "# aucun pair à configurer (et aucun épinglage).\n" +
+            "# address_family = inet : SANS lui, le groupe prend le défaut\n" +
+            "# inet6 et publie l'adresse Yggdrasil (AAAA) au lieu de l'IPv4 du\n" +
+            "# réseau local (A) — mesuré : hibreak.p ne rendait qu'un AAAA.\n" +
             "zone = \"${localZone(context)}\"\n" +
+            "address_family = \"inet\"\n" +
             "psk = \"${localPsk(context)}\"\n" +
             "peers = []\n"
         } else {
