@@ -99,3 +99,9 @@ indisponible sur les autres ABI). Il est lancé et arrêté comme sous-processus
 de l'application par
 `app/src/main/java/eu/neilalexander/yggdrasil/DhtdnsManager.kt` ; un fichier
 `config.toml` lui est écrit à chaque démarrage.
+
+## Licence
+
+MIT (voir `LICENSE`), comme yggdrasil-android dont ce projet dérive.
+Le sous-module `rust/yggdrasil-ng` reste sous MPL-2.0 ; ses sources
+sont sur https://github.com/Revertron/Yggdrasil-ng.
